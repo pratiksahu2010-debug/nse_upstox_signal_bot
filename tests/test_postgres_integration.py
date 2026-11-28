@@ -390,6 +390,9 @@ def test_postgres_migrations_and_signal_lifecycle_round_trip(monkeypatch):
         }
         signal_id = store.add_signal(signal)
         assert signal_id is not None
+        assert store._run(
+            "SELECT delivery_status FROM signals WHERE id=%s", (signal_id,), "one"
+        )[0] == "PENDING"
         assert store.add_signal(signal) is None  # same-side duplicate is rejected
         opposite_side = dict(signal, side="SHORT")
         assert store.add_signal(opposite_side) is None  # one direction per symbol/candle
