@@ -157,6 +157,23 @@ def compute_features(df: pd.DataFrame, candle_min: int = 5) -> Optional[Features
         return None
 
     window = df.iloc[-45:]
+    if not isinstance(candle_min, int) or candle_min <= 0:
+        return None
+    # Indicators assume each adjacent candle within a trading session is
+    # exactly one interval apart. Overnight/session boundaries are allowed;
+    # missing intraday bars are not silently treated as consecutive candles.
+    try:
+        local_index = (
+            window.index.tz_convert("Asia/Kolkata")
+            if window.index.tz is not None else window.index
+        )
+        expected_step = pd.Timedelta(minutes=candle_min)
+        for previous, current in zip(local_index[:-1], local_index[1:]):
+            if previous.date() == current.date() and current - previous != expected_step:
+                return None
+    except (TypeError, ValueError):
+        return None
+
     ohlcv = window.loc[:, required].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
     if not np.isfinite(ohlcv).all():
         return None
