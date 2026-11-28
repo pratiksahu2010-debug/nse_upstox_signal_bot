@@ -340,6 +340,11 @@ MIGRATIONS = (
             PRIMARY KEY (aggregate_type, aggregate_id)
         );
     """),
+    (10, "pending_signal_delivery_default", """
+        -- Change only the default for future inserts. Existing historical
+        -- delivery_status values are deliberately preserved.
+        ALTER TABLE signals ALTER COLUMN delivery_status SET DEFAULT 'PENDING'
+    """),
 )
 
 COLS = "id, module, symbol, side, bar_ts, trade_day, entry, sl, tp1, tp2, score, trig, status, r_result, details, option_tracking, actual_option_costs"
