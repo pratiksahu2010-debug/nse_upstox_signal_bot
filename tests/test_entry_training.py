@@ -139,6 +139,8 @@ def test_gap_through_stop_uses_adverse_open_fill():
     result = _evaluate_candidate(record, 0, 0.0)
     assert result["first_hit"] == "SL"
     assert result["gross_r"] == -1.5
+    assert result["mfe_r"] == 0.0
+    assert result["mae_r"] == 1.5
 
 
 def test_invalid_signal_direction_or_target_is_not_trained():
