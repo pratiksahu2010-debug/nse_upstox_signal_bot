@@ -143,6 +143,50 @@ def test_gap_through_stop_uses_adverse_open_fill():
     assert result["mae_r"] == 1.5
 
 
+def test_terminal_stop_candle_does_not_credit_later_favourable_extreme():
+    record = {
+        "direction": 1,
+        "risk_points": 2.0,
+        "original_entry": 100.0,
+        "target_r": 1.5,
+        "signal_bar_ts": "2026-11-27T09:15:00+05:30",
+        "bars": [
+            {"ts": f"2026-11-27T09:{20 + i * 5:02d}:00+05:30",
+             "open": 100.0, "high": 104.0 if i == 0 else 101.0,
+             "low": 97.0 if i == 0 else 99.0,
+             "close": 100.0}
+            for i in range(6)
+        ],
+    }
+    result = _evaluate_candidate(record, 0, 0.0)
+    assert result["first_hit"] == "SL"
+    assert result["gross_r"] == -1.0
+    assert result["mfe_r"] == 0.0
+    assert result["mae_r"] == 1.0
+
+
+def test_terminal_target_candle_caps_mfe_and_uses_open_for_mae():
+    record = {
+        "direction": 1,
+        "risk_points": 2.0,
+        "original_entry": 100.0,
+        "target_r": 1.5,
+        "signal_bar_ts": "2026-11-27T09:15:00+05:30",
+        "bars": [
+            {"ts": f"2026-11-27T09:{20 + i * 5:02d}:00+05:30",
+             "open": 100.0, "high": 105.0 if i == 0 else 101.0,
+             "low": 99.0 if i == 0 else 99.5,
+             "close": 104.0 if i == 0 else 100.0}
+            for i in range(6)
+        ],
+    }
+    result = _evaluate_candidate(record, 0, 0.0)
+    assert result["first_hit"] == "TP1"
+    assert result["gross_r"] == 1.5
+    assert result["mfe_r"] == 1.5
+    assert result["mae_r"] == 0.5
+
+
 def test_invalid_signal_direction_or_target_is_not_trained():
     stamp = datetime(2026, 11, 27, 9, 15, tzinfo=IST)
 
