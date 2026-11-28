@@ -24,6 +24,20 @@ def test_features_fail_closed_for_duplicate_or_out_of_order_timestamps():
     assert compute_features(frame.iloc[::-1]) is None
 
 
+def test_features_fail_closed_when_an_intraday_five_minute_bar_is_missing():
+    frame = _frame()
+    frame = frame.drop(frame.index[-10])
+    assert compute_features(add_indicators(frame)) is None
+
+
+def test_features_allow_normal_overnight_session_boundary():
+    first = _frame(periods=30)
+    second = _frame(periods=30)
+    second.index = pd.date_range("2026-11-19 09:15", periods=30, freq="5min", tz=IST)
+    combined = pd.concat([first, second])
+    assert compute_features(add_indicators(combined)) is not None
+
+
 def test_features_fail_closed_for_invalid_recent_ohlcv():
     frame = _frame()
     frame.iloc[-1, frame.columns.get_loc("volume")] = -1
