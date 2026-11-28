@@ -71,6 +71,9 @@ def test_postgres_store_applies_each_missing_schema_migration_once():
     assert "DO $identity_compat$" in sql_calls[schema_reconcile]
     assert "SET DEFAULT md5(random()::text || clock_timestamp()::text)" in sql_calls[schema_reconcile]
     assert "WHERE \"identity\" IS NULL" in sql_calls[schema_reconcile]
+    delivery_migration = next(sql for _, _, sql in MIGRATIONS if "pending_signal_delivery_default" in sql or "ALTER COLUMN delivery_status SET DEFAULT" in sql)
+    assert "ALTER TABLE signals ALTER COLUMN delivery_status SET DEFAULT 'PENDING'" in delivery_migration
+    assert "UPDATE signals" not in delivery_migration
 
 
 def test_postgres_store_does_not_reapply_recorded_migrations():
