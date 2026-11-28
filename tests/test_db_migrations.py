@@ -36,6 +36,7 @@ def test_postgres_store_applies_each_missing_schema_migration_once():
         (7, "option_premium_and_actual_costs"),
         (8, "schema_reconciliation"),
         (9, "actor_cqrs_event_store"),
+        (10, "pending_signal_delivery_default"),
     ])
     assert any(sql == MIGRATIONS[0][2] for sql, _, _ in calls)
     assert any(sql == MIGRATIONS[1][2] for sql, _, _ in calls)
