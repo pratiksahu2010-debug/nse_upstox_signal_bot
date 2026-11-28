@@ -163,22 +163,32 @@ def _evaluate_candidate(record, delay: int, cost_r: float):
     for bar in window:
         open_price = float(bar["open"])
         high, low = float(bar["high"]), float(bar["low"])
-        favourable = (high - entry) * direction / risk if direction > 0 else (entry - low) / risk
-        adverse = (entry - low) / risk if direction > 0 else (high - entry) / risk
-        mfe = max(mfe, favourable)
-        mae = max(mae, adverse)
         stop_hit = low <= stop if direction > 0 else high >= stop
         target_hit = high >= target if direction > 0 else low <= target
-        # Conservative same-candle ambiguity: stop is assumed first.
+
+        # OHLC cannot reveal the order of intrabar extremes. Do not credit
+        # favourable/adverse extremes that may have occurred after a terminal
+        # exit. For a stop, measure adverse excursion through the actual gap
+        # fill; for a target, cap MFE at the target and include only any adverse
+        # move already visible at the candle open.
         if stop_hit:
             # A gap through the stop fills at the worse opening price, not the stop level.
             exit_price = min(open_price, stop) if direction > 0 else max(open_price, stop)
+            mae = max(mae, max(0.0, (entry - exit_price) * direction / risk))
             first_hit = "SL"
             gross_r = (exit_price - entry) * direction / risk
             break
         if target_hit:
+            adverse_at_open = (entry - open_price) * direction / risk
+            mfe = max(mfe, float(record["target_r"]))
+            mae = max(mae, max(0.0, adverse_at_open))
             first_hit, gross_r = "TP1", float(record["target_r"])
             break
+
+        favourable = (high - entry) * direction / risk if direction > 0 else (entry - low) / risk
+        adverse = (entry - low) / risk if direction > 0 else (high - entry) / risk
+        mfe = max(mfe, favourable)
+        mae = max(mae, adverse)
     return {
         "delay_bars": delay,
         "entry": round(entry, 6),
