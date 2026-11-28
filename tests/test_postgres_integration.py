@@ -183,6 +183,18 @@ def test_postgres_migrations_and_signal_lifecycle_round_trip(monkeypatch):
             (legacy_old_symbol, old_stamp), "one",
         )[0]
         assert legacy_id > 0 and legacy_old_id > 0 and legacy_id != legacy_old_id
+        # The migration changes only the future-insert default; historical
+        # rows retain the DELIVERED value assigned by legacy reconciliation.
+        assert store._run(
+            "SELECT delivery_status FROM signals WHERE id=%s", (legacy_id,), "one"
+        )[0] == "DELIVERED"
+        delivery_default = store._run(
+            """SELECT column_default FROM information_schema.columns
+               WHERE table_schema=current_schema() AND table_name='signals'
+                 AND column_name='delivery_status'""",
+            fetch="one",
+        )[0]
+        assert delivery_default and "PENDING" in delivery_default
         # The retired FK is removed, but existing identity data remains intact.
         assert store._run(
             """SELECT count(*) FROM pg_constraint
