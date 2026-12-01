@@ -209,7 +209,7 @@ class UpstoxClient:
 
     @staticmethod
     def _retry_after(value, fallback: float) -> float:
-        """Parse Retry-After delta-seconds or HTTP-date, bounded for scan safety."""
+        """Parse Retry-After delta-seconds or HTTP-date without shortening provider delays."""
         delay = None
         if value not in (None, ""):
             try:
