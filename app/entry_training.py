@@ -16,7 +16,7 @@ log = logging.getLogger("entry_training")
 
 _STATE_KEY = "entry_timing_training_session"
 _HISTORY_KEY = "entry_timing_training_history"
-_MAX_HISTORY_SESSIONS = 10
+_MAX_HISTORY_SESSIONS = 20
 _ENABLED_KEY = "entry_timing_training_enabled"
 _MAX_SIGNALS = 150
 _DELAY_BARS = (0, 1, 2)
@@ -100,6 +100,20 @@ def _signal_record(signal_id: int, signal):
     if (side > 0 and target <= entry) or (side < 0 and target >= entry):
         return None
     target_r = abs(target - entry) / risk
+    indicators = {
+        key: value for key, value in (getattr(signal, "indicator_snapshot", {}) or {}).items()
+        if key in ("rsi", "adx", "adx_prev2", "rvol", "crosses20", "cross_age",
+                   "close_pos", "ema21_slope", "close", "vwap", "atr")
+        and isinstance(value, (int, float)) and abs(float(value)) < float("inf")
+    }
+    close, vwap, atr = indicators.get("close"), indicators.get("vwap"), indicators.get("atr")
+    if close is not None and vwap is not None and atr is not None and float(atr) > 0:
+        aligned = float(close) < float(vwap) if side < 0 else float(close) > float(vwap)
+        indicators["vwap_aligned"] = bool(aligned)
+        indicators["vwap_distance_atr"] = (
+            (float(vwap) - float(close)) / float(atr) if side < 0
+            else (float(close) - float(vwap)) / float(atr)
+        )
     return {
         "signal_id": int(signal_id),
         "symbol": str(signal.symbol),
@@ -111,12 +125,7 @@ def _signal_record(signal_id: int, signal):
         "target_r": target_r if target_r > 0 else 1.5,
         "score": int(getattr(signal, "score", 0) or 0),
         "trigger": str(getattr(signal, "trigger", "") or ""),
-        "indicators": {
-            key: value for key, value in (getattr(signal, "indicator_snapshot", {}) or {}).items()
-            if key in ("rsi", "adx", "adx_prev2", "rvol", "crosses20", "cross_age",
-                       "close_pos", "ema21_slope")
-            and isinstance(value, (int, float)) and abs(float(value)) < float("inf")
-        },
+        "indicators": indicators,
         "bars": [],
         "results": {},
     }
@@ -336,28 +345,71 @@ def pending_symbols(store, day: date):
 
 def _cohort_stats(rows):
     if not rows:
-        return {"samples": 0, "win_rate_pct": None, "mean_net_r": None, "sl_first": 0}
+        return {
+            "samples": 0, "win_rate_pct": None, "mean_net_r": None,
+            "total_net_r": 0.0, "sl_first": 0, "sessions": 0,
+            "positive_sessions": 0, "positive_session_pct": None,
+        }
     values = [float(item["net_r"]) for item in rows]
+    daily = {}
+    for item in rows:
+        day = str(item.get("_session_date") or "unknown")
+        daily[day] = daily.get(day, 0.0) + float(item["net_r"])
+    known_days = [value for day, value in daily.items() if day != "unknown"]
+    positive_days = sum(value > 0 for value in known_days)
     return {
         "samples": len(values),
         "win_rate_pct": round(100 * sum(value > 0 for value in values) / len(values), 1),
         "mean_net_r": round(mean(values), 4),
+        "total_net_r": round(sum(values), 4),
         "sl_first": sum(item.get("first_hit") == "SL" for item in rows),
+        "sessions": len(known_days),
+        "positive_sessions": positive_days,
+        "positive_session_pct": round(100 * positive_days / len(known_days), 1) if known_days else None,
     }
 
 
+def _promotion_status(stats):
+    """Conservative research gate; never changes or proposes a live setting."""
+    if stats["samples"] < 100 or stats["sessions"] < 20:
+        return "collecting_more_data"
+    if (stats["mean_net_r"] is None or stats["mean_net_r"] <= 0
+            or stats["total_net_r"] <= 0):
+        return "not_eligible_nonpositive_net_R"
+    if stats["win_rate_pct"] is None or stats["win_rate_pct"] < 35.0:
+        return "not_eligible_win_rate_below_35_pct"
+    if stats["positive_session_pct"] is None or stats["positive_session_pct"] < 60.0:
+        return "not_eligible_inconsistent_sessions"
+    return "eligible_for_manual_review_only"
+
+
 def build_multiday_report(sessions):
-    """Compare SHORT entry quality by existing indicators over up to ten sessions."""
+    """Compare SHORT and LONG VWAP/ATR entry cohorts over up to twenty sessions.
+
+    All outcomes use the signal-time underlying entry and the existing conservative
+    six-bar replay. They are underlying R, less configured TRAINING_COST_R; they
+    are not realized option-premium returns or a promise of future profitability.
+    """
     records = [
-        record for session in (sessions or [])
+        (session, record)
+        for session in (sessions or [])
         for record in (session.get("signals") or {}).values()
-        if str(record.get("side", "")).upper() == "SHORT"
-        and "0" in (record.get("results") or {})
+        if "0" in (record.get("results") or {})
     ]
+    short_records = [(session, record) for session, record in records
+                     if str(record.get("side", "")).upper() == "SHORT"]
+    long_records = [(session, record) for session, record in records
+                    if str(record.get("side", "")).upper() == "LONG"]
     groups = {"rsi": {}, "rvol": {}, "adx_slope": {}, "trend_age": {}}
-    for record in records:
+
+    def dated_result(session, record):
+        result = dict(record["results"]["0"])
+        result["_session_date"] = str(session.get("date") or "")
+        return result
+
+    for session, record in short_records:
         values = record.get("indicators") or {}
-        result = record["results"]["0"]
+        result = dated_result(session, record)
         rsi, rvol = values.get("rsi"), values.get("rvol")
         adx, adx_prev2, age = values.get("adx"), values.get("adx_prev2"), values.get("cross_age")
         if rsi is not None:
@@ -371,13 +423,84 @@ def build_multiday_report(sessions):
             groups["adx_slope"].setdefault(key, []).append(result)
         key = "no_cross_in_lookback" if age is None else ("0-3_bars" if int(age) <= 3 else "4+_bars")
         groups["trend_age"].setdefault(key, []).append(result)
+
+    def entry_quality_cohorts(items, side):
+        cohorts = {"baseline_all": []}
+        if side == "SHORT":
+            cohorts.update({
+                "vwap_atr_0_1_5": [],
+                "vwap_atr_rsi_35_40": [],
+                "vwap_atr_rsi_40_45": [],
+                "vwap_atr_rsi_45_50": [],
+            })
+        else:
+            cohorts.update({
+                "vwap_atr_0_1_5": [],
+                "vwap_atr_rsi_30_40": [],
+                "vwap_atr_rsi_40_50": [],
+                "vwap_atr_rsi_50_60": [],
+                "vwap_atr_rsi_60_70": [],
+                "vwap_atr_rsi_70_plus": [],
+            })
+        for session, record in items:
+            values = record.get("indicators") or {}
+            result = dated_result(session, record)
+            cohorts["baseline_all"].append(result)
+            distance = values.get("vwap_distance_atr")
+            aligned = values.get("vwap_aligned")
+            rsi = values.get("rsi")
+            # Backward-compatible derivation for records that saved raw inputs
+            # but predate the derived cohort fields.
+            if distance is None:
+                close, vwap, atr = values.get("close"), values.get("vwap"), values.get("atr")
+                if close is not None and vwap is not None and atr is not None and float(atr) > 0:
+                    aligned = float(close) < float(vwap) if side == "SHORT" else float(close) > float(vwap)
+                    distance = ((float(vwap) - float(close)) if side == "SHORT"
+                                else (float(close) - float(vwap))) / float(atr)
+            in_band = bool(aligned) and distance is not None and 0 < float(distance) <= 1.5
+            if not in_band:
+                continue
+            cohorts["vwap_atr_0_1_5"].append(result)
+            if rsi is None:
+                continue
+            if side == "SHORT":
+                band = ("35_40" if 35 <= float(rsi) < 40 else
+                        "40_45" if 40 <= float(rsi) < 45 else
+                        "45_50" if 45 <= float(rsi) < 50 else None)
+            else:
+                band = ("30_40" if 30 <= float(rsi) < 40 else
+                        "40_50" if 40 <= float(rsi) < 50 else
+                        "50_60" if 50 <= float(rsi) < 60 else
+                        "60_70" if 60 <= float(rsi) < 70 else
+                        "70_plus" if float(rsi) >= 70 else None)
+            if band:
+                cohorts[f"vwap_atr_rsi_{band}"].append(result)
+        stats = {name: _cohort_stats(rows) for name, rows in cohorts.items()}
+        for item in stats.values():
+            item["promotion_status"] = _promotion_status(item)
+        return stats
+
+    short_quality = entry_quality_cohorts(short_records, "SHORT")
+    long_quality = entry_quality_cohorts(long_records, "LONG")
     return {
-        "sessions": len({str(session.get("date")) for session in (sessions or [])}),
-        "short_samples": len(records),
+        "sessions": len({str(session.get("date")) for session, _ in records}),
+        "short_samples": len(short_records),
+        "long_samples": len(long_records),
         "by_rsi": {key: _cohort_stats(rows) for key, rows in groups["rsi"].items()},
         "by_rvol": {key: _cohort_stats(rows) for key, rows in groups["rvol"].items()},
         "by_adx_slope": {key: _cohort_stats(rows) for key, rows in groups["adx_slope"].items()},
         "by_trend_age": {key: _cohort_stats(rows) for key, rows in groups["trend_age"].items()},
+        "short_entry_quality": short_quality,
+        "long_entry_quality": long_quality,
+        "validation_requirements": {
+            "minimum_trades_per_cohort": 100,
+            "minimum_sessions": 20,
+            "minimum_positive_trade_rate_pct": 35.0,
+            "minimum_positive_sessions_pct": 60.0,
+            "require_positive_total_and_mean_net_r": True,
+            "status_is_research_only": True,
+        },
+        "return_basis": "underlying-price R less configured TRAINING_COST_R; excludes actual option premium, brokerage, taxes and slippage unless separately reconciled",
         "research_only": True,
         "live_strategy_changed": False,
     }
@@ -428,6 +551,22 @@ def format_daily_report(report):
     multi = report.get("multi_day") or {}
     if multi.get("short_samples"):
         lines.append(f"Multi-day SHORT research: {multi['short_samples']} samples across {multi['sessions']} sessions")
+        for side_label, key in (("SHORT", "short_entry_quality"), ("LONG", "long_entry_quality")):
+            cohorts = multi.get(key) or {}
+            for name, stats in cohorts.items():
+                if stats.get("samples", 0) < 1:
+                    continue
+                win = stats.get("win_rate_pct")
+                avg = stats.get("mean_net_r")
+                lines.append(
+                    f"{side_label} {name}: n={stats['samples']} · win "
+                    f"{win:.1f}% · avg {avg:+.2f}R · sessions {stats['sessions']} · "
+                    f"{stats['promotion_status']}"
+                )
+        lines.append(
+            "Validation gate: >=100 trades, >=20 sessions, >=35% positive trades, "
+            ">=60% positive sessions and positive net R. Underlying R is not option P&L."
+        )
         for label, key in (("RSI", "by_rsi"), ("RVOL", "by_rvol"),
                            ("ADX slope", "by_adx_slope"), ("Trend age", "by_trend_age")):
             cohorts = multi.get(key) or {}
