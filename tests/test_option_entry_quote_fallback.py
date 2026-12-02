@@ -42,6 +42,8 @@ class QuoteClient:
 
 def _dispatch_with_empty_stream(monkeypatch, *, quote_failure=False, liquidity_checks=False):
     now = datetime(2026, 11, 19, 10, 5, tzinfo=IST)
+    import app.options as options
+    monkeypatch.setattr(options.time, "time", lambda: now.timestamp())
     client = QuoteClient(now, fail=quote_failure)
     store = MemoryStore()
     engine = Engine(client, store, notify=lambda _message: True)
@@ -159,6 +161,8 @@ class StaleQuoteClient(QuoteClient):
 
 def test_fresh_stream_quote_can_validate_atm_fallback_before_liquidity_rejection(monkeypatch):
     now = datetime(2026, 11, 19, 10, 5, tzinfo=IST)
+    import app.options as options
+    monkeypatch.setattr(options.time, "time", lambda: now.timestamp())
     client = StaleQuoteClient(now)
     store = MemoryStore()
     engine = Engine(client, store, notify=lambda _message: True)
@@ -246,6 +250,8 @@ class StaleThenFreshQuoteClient(QuoteClient):
 
 def test_stale_candidate_batch_does_not_suppress_selected_contract_rest_retry(monkeypatch):
     now = datetime(2026, 11, 19, 10, 5, tzinfo=IST)
+    import app.options as options
+    monkeypatch.setattr(options.time, "time", lambda: now.timestamp())
     client = StaleThenFreshQuoteClient(now)
     store = MemoryStore()
     engine = Engine(client, store, notify=lambda _message: True)
