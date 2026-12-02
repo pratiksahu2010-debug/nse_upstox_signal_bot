@@ -27,3 +27,21 @@ def test_dispatch_rejects_incomplete_or_malformed_bar_timestamp():
     now = datetime(2026, 11, 23, 11, 57, 10, tzinfo=IST)
 
     assert not dispatch_bar_is_fresh("not-a-timestamp", now)
+
+
+
+def test_database_cooldown_blocks_four_completed_candles_and_allows_fifth():
+    from app.engine import signal_cooldown_active
+
+    last = pd.Timestamp("2026-11-23T10:00:00+05:30")
+    assert signal_cooldown_active(last + pd.Timedelta(minutes=5), last, 4)
+    assert signal_cooldown_active(last + pd.Timedelta(minutes=20), last, 4)
+    assert not signal_cooldown_active(last + pd.Timedelta(minutes=25), last, 4)
+
+
+def test_database_cooldown_normalizes_naive_persisted_timestamps():
+    from app.engine import signal_cooldown_active
+
+    last = "2026-11-23T10:00:00"
+    current = pd.Timestamp("2026-11-23T10:20:00+05:30")
+    assert signal_cooldown_active(current, last, 4)
