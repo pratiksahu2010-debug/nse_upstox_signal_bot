@@ -13,6 +13,7 @@ from .config import DRY_RUN, TELEGRAM_CHAT_ID, TELEGRAM_TOKEN
 
 log = logging.getLogger("telegram")
 _lock = threading.Lock()
+_delivery_lock = threading.Lock()
 _last = [0.0]
 
 
@@ -62,7 +63,7 @@ def format_signal(sig: Signal) -> str:
         lines.append(_b("FORCED TEST"))
     return "\n".join(lines)
 
-def _send_payload(payload: dict, signal_label=None) -> bool:
+def _send_payload_serial(payload: dict, signal_label=None) -> bool:
     """Send one Telegram message with bounded retry and the shared chat limiter."""
     if DRY_RUN or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         log.info("[telegram %s]\n%s", "dry-run" if DRY_RUN else "not configured", payload.get("text", ""))
@@ -102,6 +103,11 @@ def _send_payload(payload: dict, signal_label=None) -> bool:
             log.error("telegram request failed (%s)", type(exc).__name__)
             time.sleep(2 * (attempt + 1))
     return False
+
+def _send_payload(payload: dict, signal_label=None) -> bool:
+    # Serialize all sender threads as well as applying the 1 msg/s chat pacing.
+    with _delivery_lock:
+        return _send_payload_serial(payload, signal_label)
 
 def _feedback_row(signal_id: int) -> list:
     return [
