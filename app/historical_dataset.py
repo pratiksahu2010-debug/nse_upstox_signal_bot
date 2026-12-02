@@ -68,9 +68,10 @@ def _normalise_frame(frame: pd.DataFrame) -> pd.DataFrame:
     data = frame.copy()
     if "timestamp" in data.columns:
         stamps = pd.to_datetime(data.pop("timestamp"), errors="coerce", utc=True)
+        stamps = stamps.dt.tz_convert("Asia/Kolkata")
     else:
-        stamps = pd.to_datetime(data.index, errors="coerce", utc=True)
-    data.index = stamps.tz_convert("Asia/Kolkata")
+        stamps = pd.to_datetime(data.index, errors="coerce", utc=True).tz_convert("Asia/Kolkata")
+    data.index = stamps
     for col in OHLCV:
         if col not in data:
             data[col] = pd.NA
@@ -195,7 +196,18 @@ def collect_dataset(client, keys: dict[str, str], start: date, end: date,
                 log.warning("Could not read cached CSV for %s; re-fetching chunks", symbol)
                 completed.clear()
                 existing = pd.DataFrame(columns=["timestamp", *OHLCV])
+        else:
+            # A manifest without its data file is not a resumable completed cache.
+            completed.clear()
+        if not existing.empty:
+            existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True, errors="coerce")
+            existing = existing.dropna(subset=["timestamp"])
+            existing = existing[
+                (existing["timestamp"] >= pd.Timestamp(start, tz="Asia/Kolkata").tz_convert("UTC"))
+                & (existing["timestamp"] < (pd.Timestamp(end, tz="Asia/Kolkata") + pd.Timedelta(days=1)).tz_convert("UTC"))
+            ]
         collected = [existing] if not existing.empty else []
+        merged = existing.copy()
         errors = dict(prior.get("failed_chunks", {}))
         for chunk_start, chunk_end in chunks:
             chunk_id = f"{chunk_start.isoformat()}:{chunk_end.isoformat()}"
@@ -240,7 +252,7 @@ def collect_dataset(client, keys: dict[str, str], start: date, end: date,
             "instrument_key": key,
             "completed_chunks": sorted(completed),
             "failed_chunks": errors,
-            "quality": quality_summary(merged if "merged" in locals() else pd.DataFrame()),
+            "quality": quality_summary(merged),
             "csv_file": symbol_path.name if symbol_path.exists() else None,
         }
         _atomic_json(manifest_path, manifest)
