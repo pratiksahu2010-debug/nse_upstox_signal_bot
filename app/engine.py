@@ -891,7 +891,9 @@ class Engine:
         prepared = []
         for sig in cands:
             if cd:
-                last = self.store.last_signal_ts(module, sig.symbol, sig.side)
+                # Cooldown is symbol-wide: an opposite-direction signal
+                # must not bypass the four completed-candle lock.
+                last = self.store.last_signal_ts(module, sig.symbol)
                 if last is not None:
                     if signal_cooldown_active(sig.bar_ts, last, cd):
                         d["rejects"]["cooldown"] += 1
