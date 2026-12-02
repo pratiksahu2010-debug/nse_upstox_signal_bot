@@ -79,7 +79,7 @@ def _normalise_frame(frame: pd.DataFrame) -> pd.DataFrame:
         data[col] = pd.to_numeric(data[col], errors="coerce")
     data = data[~data.index.isna()]
     values = data[list(OHLCV)].to_numpy(dtype=float)
-    valid = pd.notna(data[list(OHLCV)]).all(axis=1).to_numpy()
+    valid = pd.notna(data[list(OHLCV)]).all(axis=1).to_numpy(dtype=bool, copy=True)
     import numpy as np
     valid &= np.isfinite(values).all(axis=1)
     valid &= (data["volume"].to_numpy(dtype=float) >= 0)
