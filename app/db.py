@@ -538,8 +538,13 @@ class MemoryStore:
                     r["status"] = "EXPIRED"
                     r["closed_at"] = r.get("closed_at") or datetime.now(timezone.utc)
 
-    def last_signal_ts(self, module: str, symbol: str, side: str) -> Optional[datetime]:
-        ts = [r["bar_ts"] for r in self.rows if r["module"] == module and r["symbol"] == symbol and r["side"] == side]
+    def last_signal_ts(self, module: str, symbol: str, side: Optional[str] = None) -> Optional[datetime]:
+        # side=None intentionally returns the latest CALL or PUT for symbol-wide cooldown.
+        ts = [
+            r["bar_ts"] for r in self.rows
+            if r["module"] == module and r["symbol"] == symbol
+            and (side is None or r["side"] == side)
+        ]
         return max(ts) if ts else None
 
     def open_signals(self, day: date, module: Optional[str] = None, symbol: Optional[str] = None) -> list:
@@ -1114,9 +1119,17 @@ class PostgresStore(MemoryStore):
         self._run("UPDATE signals SET status='EXPIRED', closed_at=COALESCE(closed_at, now()) "
                   "WHERE status IN ('OPEN','TP1') AND trade_day < %s", (day,))
 
-    def last_signal_ts(self, module: str, symbol: str, side: str) -> Optional[datetime]:
-        row = self._run("SELECT max(bar_ts) FROM signals WHERE module=%s AND symbol=%s AND side=%s",
-                        (module, symbol, side), "one")
+    def last_signal_ts(self, module: str, symbol: str, side: Optional[str] = None) -> Optional[datetime]:
+        if side is None:
+            row = self._run(
+                "SELECT max(bar_ts) FROM signals WHERE module=%s AND symbol=%s",
+                (module, symbol), "one",
+            )
+        else:
+            row = self._run(
+                "SELECT max(bar_ts) FROM signals WHERE module=%s AND symbol=%s AND side=%s",
+                (module, symbol, side), "one",
+            )
         return row[0] if row else None
 
     def open_signals(self, day: date, module: Optional[str] = None, symbol: Optional[str] = None) -> list:
