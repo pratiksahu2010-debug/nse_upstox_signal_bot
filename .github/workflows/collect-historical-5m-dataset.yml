@@ -41,11 +41,12 @@ jobs:
             exit 1
           fi
           python - <<'PY'
-          from datetime import date
+          from datetime import date, datetime
+          from zoneinfo import ZoneInfo
           import os
           start = date.fromisoformat(os.environ["FROM_DATE"])
           end = date.fromisoformat(os.environ["TO_DATE"])
-          today = date.today()
+          today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
           if start > end:
               raise SystemExit("from_date must be on or before to_date")
           if end >= today:
