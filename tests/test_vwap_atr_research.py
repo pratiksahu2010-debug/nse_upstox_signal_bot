@@ -46,7 +46,7 @@ def test_short_vwap_atr_and_rsi_cohorts_are_separate_from_baseline():
         "signals": {
             "1": _record("SHORT", 37.0, 99.0, 100.0, 1.0, 1.5),
             "2": _record("SHORT", 42.0, 99.0, 100.0, 1.0, -1.0),
-            "3": _record("SHORT", 47.0, 98.0, 100.0, 1.0, 0.5),
+            "3": _record("SHORT", 47.0, 99.5, 100.0, 1.0, 0.5),
             "4": _record("SHORT", 37.0, 97.0, 100.0, 1.0, -1.0),
         },
     }]
