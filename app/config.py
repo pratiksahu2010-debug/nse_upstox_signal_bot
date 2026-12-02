@@ -123,12 +123,15 @@ class NormalCfg:
     # ADX 20 is the current approved hard floor; stale Render values cannot weaken it.
     # Operators may still raise N_ADX_MIN above 20.
     adx_min: float = max(20.0, _f("N_ADX_MIN", 20))
-    # One final quality gate; individual indicator thresholds above remain unchanged.
-    score_min: int = max(0, min(100, _i("N_SCORE_MIN", 72)))
+    # Six binary indicator conditions (2 points each): early candidate at 6/12,
+    # confirmed Telegram signal at 8/12. Legacy N_SCORE_MIN is intentionally ignored.
+    early_score_min: int = max(0, min(12, _i("N_EARLY_SCORE_GATE", 6)))
+    score_min: int = max(early_score_min, min(12, _i("N_SCORE_GATE", 8)))
+    candidate_expiry_bars: int = 2
     sl_atr: float = _f("N_SL_ATR", 1.2)
     tp1_r: float = _f("N_TP1_R", 1.5)
     tp2_r: float = _f("N_TP2_R", 2.0)
-    # Per-symbol lifecycle enforces the four-bar cooldown; disable legacy dispatch cooldown.
+    # Per-symbol lifecycle enforces the four-completed-bar cooldown.
     cooldown_bars: int = 0
     daily_cap: int = _i("N_DAILY_CAP", 1000)
     per_cycle_top: int = _i("N_PER_CYCLE_TOP", 1000)
