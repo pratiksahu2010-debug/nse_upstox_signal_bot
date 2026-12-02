@@ -182,3 +182,12 @@ def test_multiday_short_cohorts_use_saved_indicator_snapshot():
     assert report["by_adx_slope"]["falling"]["samples"] == 1
     assert report["by_trend_age"]["4+_bars"]["samples"] == 1
     assert report["live_strategy_changed"] is False
+
+
+def test_signal_record_keeps_existing_entry_quality_indicators():
+    from app.entry_training import _signal_record
+
+    stamp = datetime(2026, 11, 27, 9, 15, tzinfo=IST)
+    record = _signal_record(12, Signal(stamp))
+    assert record["indicators"]["adx"] == 25.0
+    assert record["indicators"]["rvol"] == 1.4
