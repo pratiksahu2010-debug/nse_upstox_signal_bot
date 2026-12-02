@@ -49,7 +49,7 @@ jobs:
           if start > end:
               raise SystemExit("from_date must be on or before to_date")
           if end >= today:
-              raise SystemExit("to_date must be before the current UTC date; choose a completed NSE session")
+              raise SystemExit("to_date must be before today in Asia/Kolkata; choose a completed NSE session")
           PY
         env:
           FROM_DATE: ${{ inputs.from_date }}
