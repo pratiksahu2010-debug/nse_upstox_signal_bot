@@ -1205,14 +1205,19 @@ class Engine:
                     d["rejects"]["telegram_failed"] += 1
 
         if delivery_queue:
-            try:
-                batch_results = send_batch([
-                    {"text": text, "signal_id": signal_id}
-                    for signal_id, text in delivery_queue
-                ])
-            except Exception:
-                log.exception("batched Telegram delivery failed")
+            if self.scanner_lease.lost:
+                d["rejects"]["scanner_lease_lost"] += 1
+                # Leave persisted rows pending so the next lease holder can retry.
                 batch_results = [False] * len(delivery_queue)
+            else:
+                try:
+                    batch_results = send_batch([
+                        {"text": text, "signal_id": signal_id}
+                        for signal_id, text in delivery_queue
+                    ])
+                except Exception:
+                    log.exception("batched Telegram delivery failed")
+                    batch_results = [False] * len(delivery_queue)
             if len(batch_results) != len(delivery_queue):
                 log.error("batched Telegram result count mismatch expected=%d actual=%d",
                           len(delivery_queue), len(batch_results))
