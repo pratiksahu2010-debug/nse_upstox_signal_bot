@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: ["main", "audit/phase-*", "upgrade/phase-*", "training-*"]
+    branches: ["main", "audit/phase-*", "upgrade/phase-*", "training-*", "research/historical-5m-dataset-collector"]
   pull_request:
     branches: ["main"]
 
