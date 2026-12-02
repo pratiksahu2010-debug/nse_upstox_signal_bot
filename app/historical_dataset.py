@@ -88,7 +88,8 @@ def _normalise_frame(frame: pd.DataFrame) -> pd.DataFrame:
     data = data.loc[valid, list(OHLCV)].sort_index()
     data = data[~data.index.duplicated(keep="last")]
     data = data.between_time(SESSION_START, SESSION_LAST, inclusive="both")
-    data = data[data.index.minute % BAR_MINUTES == 0]
+    data = data[(data.index.minute % BAR_MINUTES == 0)
+                & (data.index.second == 0) & (data.index.microsecond == 0)]
     data.index.name = "timestamp"
     return data.reset_index()[columns]
 
