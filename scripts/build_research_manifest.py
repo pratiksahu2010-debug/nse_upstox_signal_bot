@@ -115,9 +115,23 @@ def main(argv=None):
     args = parse_args(argv)
     try:
         if args.stocks_only:
-            rows = stream_master("NSE")
+            master_rows = stream_master("NSE")
+            stock_names = set(symbols.FIXED_STOCK_SYMBOLS)
+            # resolve_nse includes all index futures when no explicit index
+            # allowlist is supplied. Filter those rows before resolution so
+            # this mode cannot accidentally pull a current index future.
+            stock_rows = [
+                row for row in master_rows
+                if (
+                    row.get("segment") == "NSE_EQ"
+                    and row.get("trading_symbol") in stock_names
+                ) or (
+                    row.get("segment") == "NSE_FO"
+                    and row.get("underlying_symbol") in stock_names
+                )
+            ]
             universe = resolve_nse(
-                rows, datetime.now(IST), symbols.FIXED_STOCK_SYMBOLS, [],
+                stock_rows, datetime.now(IST), symbols.FIXED_STOCK_SYMBOLS, [],
                 require_options=True,
             )
         else:
