@@ -121,7 +121,8 @@ The values below match the committed `.env.example` template and the defaults in
 | `N_LAST_ENTRY` | `15:00` | Last entry time (IST) |
 | `N_SESSION_END` | `15:15` | Strategy session end (IST) |
 | `N_ADX_MIN` | `20` | ADX14 minimum; code enforces a hard floor of 20 |
-| `N_EARLY_SCORE_GATE` | `6` | Silent candidate threshold (0–12); Neon only, no Telegram |\n| `N_SCORE_GATE` | `8` | Final Telegram signal threshold (0–12); DI confirmation remains mandatory |
+| `N_EARLY_SCORE_GATE` | `6` | Silent candidate threshold (0–12); Neon only, no Telegram |
+| `N_SCORE_GATE` | `8` | Final Telegram signal threshold (0–12); DI confirmation remains mandatory |
 | `N_SL_ATR` | `1.2` | Stop distance in ATR multiples |
 | `N_TP1_R` | `1.5` | First target in R |
 | `N_TP2_R` | `2.0` | Second target in R |
