@@ -41,3 +41,32 @@ def test_v3_websocket_uses_documented_accept_header(monkeypatch):
 
     assert captured["uri"].startswith("wss://")
     assert captured["extra_headers"] == {"Accept": "*/*"}
+
+
+def test_handshake_status_supports_websockets_12_exception_shape():
+    from types import SimpleNamespace
+
+    exc = SimpleNamespace(status_code=403)
+    assert UpstoxMarketStream._handshake_status(exc) == 403
+
+
+def test_handshake_status_supports_websockets_13_exception_shape():
+    from types import SimpleNamespace
+
+    exc = SimpleNamespace(response=SimpleNamespace(status_code=401))
+    assert UpstoxMarketStream._handshake_status(exc) == 401
+
+
+def test_handshake_status_returns_none_for_non_http_errors():
+    assert UpstoxMarketStream._handshake_status(RuntimeError("network down")) is None
+
+
+def test_auth_rejections_use_long_cooldown():
+    assert UpstoxMarketStream._retry_delay(401, 1) == 300.0
+    assert UpstoxMarketStream._retry_delay(403, 30) == 300.0
+
+
+def test_transient_failures_keep_bounded_exponential_backoff():
+    assert UpstoxMarketStream._retry_delay(None, 1) == 1.0
+    assert UpstoxMarketStream._retry_delay(None, 8) == 8.0
+    assert UpstoxMarketStream._retry_delay(None, 60) == 30.0
