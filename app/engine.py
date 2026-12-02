@@ -24,7 +24,7 @@ from .config import (ENGINE, IST, NORMAL, OPTION_QUOTE, OPTION_MARKET_SNAPSHOT, 
 from .indicators import add_indicators, compute_features
 from .options import (snapshot_metrics, validate_option_liquidity, stream_quote_snapshot,
                      initial_option_tracking, update_option_tracking)
-from .telegram import format_signal, send
+from .telegram import format_signal, send, send_batch
 from .tracker import measure_excursions, measure_target_times, simulate
 from .universe import Universe, build_universe, pick_option, nearby_options
 
@@ -1119,6 +1119,7 @@ class Engine:
 
         accepted = 0
         entry_training_signals = []
+        delivery_queue = []
         for sig in prepared:
             if self.scanner_lease.lost:
                 d["rejects"]["scanner_lease_lost"] += 1
@@ -1177,26 +1178,67 @@ class Engine:
             log.info("SIGNAL %s %s %s score=%d entry=%.2f sl=%.2f", module, sig.symbol, sig.side, sig.score,
                      sig.entry, sig.sl)
             dispatch_counts["telegram_attempted"] += 1
-            try:
-                result = (send(message, signal_id=sid) if self.notify is send
-                          else self.notify(message))
-                ok = result is not False
-                delivery_error = None if ok else "notify returned false"
-            except Exception as e:
-                ok = False
-                delivery_error = str(e)
-                log.exception("Telegram delivery failed for signal id=%s", sid)
-            try:
-                self.store.mark_notification(sid, ok, delivery_error)
-            except Exception:
-                d["rejects"]["delivery_state_error"] += 1
-                log.exception("could not persist Telegram delivery state for signal id=%s", sid)
-            if ok:
-                sent += 1
-                dispatch_counts["telegram_ok"] += 1
+            if self.notify is send:
+                # Persist eligible alerts first, then batch delivery. Telegram limits
+                # a chat to roughly one message/second; individual sends can add
+                # over a minute to a high-signal scan.
+                delivery_queue.append((sid, message))
             else:
-                dispatch_counts["telegram_failed"] += 1
-                d["rejects"]["telegram_failed"] += 1
+                try:
+                    result = self.notify(message)
+                    ok = result is not False
+                    delivery_error = None if ok else "notify returned false"
+                except Exception as e:
+                    ok = False
+                    delivery_error = str(e)
+                    log.exception("Telegram delivery failed for signal id=%s", sid)
+                try:
+                    self.store.mark_notification(sid, ok, delivery_error)
+                except Exception:
+                    d["rejects"]["delivery_state_error"] += 1
+                    log.exception("could not persist Telegram delivery state for signal id=%s", sid)
+                if ok:
+                    sent += 1
+                    dispatch_counts["telegram_ok"] += 1
+                else:
+                    dispatch_counts["telegram_failed"] += 1
+                    d["rejects"]["telegram_failed"] += 1
+
+        if delivery_queue:
+            if self.scanner_lease.lost:
+                d["rejects"]["scanner_lease_lost"] += 1
+                # Leave persisted rows pending so the next lease holder can retry.
+                batch_results = [False] * len(delivery_queue)
+            else:
+                try:
+                    batch_results = send_batch([
+                        {"text": text, "signal_id": signal_id}
+                        for signal_id, text in delivery_queue
+                    ])
+                except Exception:
+                    log.exception("batched Telegram delivery failed")
+                    batch_results = [False] * len(delivery_queue)
+            if len(batch_results) != len(delivery_queue):
+                log.error("batched Telegram result count mismatch expected=%d actual=%d",
+                          len(delivery_queue), len(batch_results))
+                batch_results = list(batch_results[:len(delivery_queue)]) + [
+                    False
+                ] * max(0, len(delivery_queue) - len(batch_results))
+            for (signal_id, _text), ok in zip(delivery_queue, batch_results):
+                try:
+                    self.store.mark_notification(
+                        signal_id, bool(ok),
+                        None if ok else "batched Telegram delivery failed",
+                    )
+                except Exception:
+                    d["rejects"]["delivery_state_error"] += 1
+                    log.exception("could not persist Telegram delivery state for signal id=%s", signal_id)
+                if ok:
+                    sent += 1
+                    dispatch_counts["telegram_ok"] += 1
+                else:
+                    dispatch_counts["telegram_failed"] += 1
+                    d["rejects"]["telegram_failed"] += 1
         d["dispatch_counts"] = dispatch_counts
         dispatch_rejects = {
             key: value for key, value in d["rejects"].items()
@@ -1226,25 +1268,43 @@ class Engine:
             d["rejects"]["outbox_read_error"] += 1
             log.exception("could not read Telegram outbox")
             return
+        if self.scanner_lease.lost:
+            d["rejects"]["scanner_lease_lost"] += 1
+            return
+        if self.notify is send and pending:
+            try:
+                results = send_batch([
+                    {"text": item["text"], "signal_id": item["id"]}
+                    for item in pending
+                ])
+            except Exception:
+                log.exception("batched Telegram outbox retry failed")
+                results = [False] * len(pending)
+            if len(results) != len(pending):
+                results = list(results[:len(pending)]) + [False] * max(0, len(pending) - len(results))
+            for item, ok in zip(pending, results):
+                try:
+                    self.store.mark_notification(item["id"], bool(ok),
+                        None if ok else "batched Telegram retry failed")
+                except Exception:
+                    d["rejects"]["telegram_retry_failed"] += 1
+                    log.exception("could not persist Telegram retry state for signal id=%s", item["id"])
+                if not ok: d["rejects"]["telegram_retry_failed"] += 1
+            return
         for item in pending:
             if self.scanner_lease.lost:
                 d["rejects"]["scanner_lease_lost"] += 1
                 break
             try:
-                result = (send(item["text"], signal_id=item["id"]) if self.notify is send
-                          else self.notify(item["text"]))
+                result = self.notify(item["text"])
                 ok = result is not False
                 self.store.mark_notification(item["id"], ok, None if ok else "notify returned false")
-                if not ok:
-                    d["rejects"]["telegram_retry_failed"] += 1
+                if not ok: d["rejects"]["telegram_retry_failed"] += 1
             except Exception as e:
-                try:
-                    self.store.mark_notification(item["id"], False, str(e))
-                except Exception:
-                    log.exception("could not persist Telegram retry failure")
+                try: self.store.mark_notification(item["id"], False, str(e))
+                except Exception: log.exception("could not persist Telegram retry failure")
                 d["rejects"]["telegram_retry_failed"] += 1
                 log.exception("Telegram retry failed for signal id=%s", item["id"])
-
     def _track_option_quotes(self, open_rows: dict, now: datetime, diag: dict):
         """Track fresh option quotes for persisted open signals; never gate signals."""
         rows = [row for items in open_rows.values() for row in items]

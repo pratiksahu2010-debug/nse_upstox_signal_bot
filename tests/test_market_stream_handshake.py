@@ -70,3 +70,21 @@ def test_transient_failures_keep_bounded_exponential_backoff():
     assert UpstoxMarketStream._retry_delay(None, 1) == 1.0
     assert UpstoxMarketStream._retry_delay(None, 8) == 8.0
     assert UpstoxMarketStream._retry_delay(None, 60) == 30.0
+
+
+def test_handshake_metadata_extracts_safe_provider_request_id():
+    from types import SimpleNamespace
+    response = SimpleNamespace(
+        headers={"x-request-id": "upstox-request-123", "server": "edge-gateway",
+                 "content-type": "text/plain"},
+        reason_phrase="Forbidden",
+    )
+    metadata = UpstoxMarketStream._handshake_metadata(SimpleNamespace(response=response))
+    assert metadata == {"request_id": "upstox-request-123",
+                        "server": "edge-gateway", "reason": "Forbidden"}
+
+
+def test_handshake_metadata_handles_missing_headers():
+    assert UpstoxMarketStream._handshake_metadata(RuntimeError("denied")) == {
+        "request_id": None, "server": None, "reason": None,
+    }

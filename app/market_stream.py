@@ -34,6 +34,9 @@ class UpstoxMarketStream:
         self.last_quote_at = None
         self.last_error = ""
         self.last_handshake_status = None
+        self.last_handshake_request_id = None
+        self.last_handshake_server = None
+        self.last_handshake_reason = None
         self.retry_after_at = None
         self.reconnects = 0
         self.ticks = 0
@@ -126,6 +129,9 @@ class UpstoxMarketStream:
             reconnects = self.reconnects
             last_error = self.last_error
             last_handshake_status = self.last_handshake_status
+            last_handshake_request_id = self.last_handshake_request_id
+            last_handshake_server = self.last_handshake_server
+            last_handshake_reason = self.last_handshake_reason
             retry_after_at = self.retry_after_at
             cache_size = len(self._quotes)
         def age_seconds(value):
@@ -153,6 +159,9 @@ class UpstoxMarketStream:
             "last_quote_age_sec": round(quote_age, 2) if quote_age is not None else None,
             "last_error": last_error,
             "last_handshake_status": last_handshake_status,
+            "last_handshake_request_id": last_handshake_request_id,
+            "last_handshake_server": last_handshake_server,
+            "last_handshake_reason": last_handshake_reason,
             "retry_in_sec": (
                 round(max(0.0, retry_after_at - time.monotonic()), 1)
                 if retry_after_at is not None else 0.0
@@ -181,6 +190,26 @@ class UpstoxMarketStream:
             return int(status) if status is not None else None
         except (TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _handshake_metadata(exc):
+        """Extract provider support metadata without exposing the one-time URL or body."""
+        response = getattr(exc, "response", None)
+        headers = getattr(response, "headers", None) or getattr(exc, "headers", None) or {}
+        def header(*names):
+            for name in names:
+                try: value = headers.get(name)
+                except Exception: value = None
+                if value not in (None, ""): return str(value)[:160]
+            return None
+        reason = (getattr(response, "reason_phrase", None)
+                  or getattr(response, "reason", None)
+                  or getattr(exc, "reason", None))
+        return {
+            "request_id": header("x-request-id", "request-id", "x-correlation-id", "x-amzn-requestid"),
+            "server": header("server"),
+            "reason": str(reason)[:100] if reason else None,
+        }
 
     @staticmethod
     def _retry_delay(status, fallback):
@@ -214,6 +243,9 @@ class UpstoxMarketStream:
                         self.connected = True
                         self.last_error = ""
                         self.last_handshake_status = None
+                        self.last_handshake_request_id = None
+                        self.last_handshake_server = None
+                        self.last_handshake_reason = None
                         self.retry_after_at = None
                     request = {
                         "guid": str(uuid.uuid4()),
@@ -237,10 +269,14 @@ class UpstoxMarketStream:
             except Exception as exc:
                 status = self._handshake_status(exc)
                 retry_delay = self._retry_delay(status, delay)
+                handshake_meta = self._handshake_metadata(exc)
                 with self._lock:
                     self.connected = False
                     self.last_error = f"{type(exc).__name__}: {str(exc)[:180]}"
                     self.last_handshake_status = status
+                    self.last_handshake_request_id = handshake_meta["request_id"]
+                    self.last_handshake_server = handshake_meta["server"]
+                    self.last_handshake_reason = handshake_meta["reason"]
                     self.retry_after_at = time.monotonic() + retry_delay
                     self.reconnects += 1
                 if not self._stop.is_set():
@@ -249,8 +285,9 @@ class UpstoxMarketStream:
                         log.error(
                             "Upstox market feed handshake rejected (HTTP %s); "
                             "cooling down %.0fs. REST candle scanning remains independent. "
-                            "Check Analytics Token validity and active feed connections (limit: 2).",
-                            status, retry_delay,
+                            "Check Analytics Token validity and active feed connections (limit: 2); "
+                            "provider_request_id=%s.",
+                            status, retry_delay, handshake_meta["request_id"] or "unavailable",
                         )
                         delay = 1.0
                     else:
