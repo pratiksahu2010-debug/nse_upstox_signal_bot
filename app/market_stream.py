@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -32,6 +33,8 @@ class UpstoxMarketStream:
         self.last_message_at = None
         self.last_quote_at = None
         self.last_error = ""
+        self.last_handshake_status = None
+        self.retry_after_at = None
         self.reconnects = 0
         self.ticks = 0
 
@@ -122,6 +125,8 @@ class UpstoxMarketStream:
             ticks = self.ticks
             reconnects = self.reconnects
             last_error = self.last_error
+            last_handshake_status = self.last_handshake_status
+            retry_after_at = self.retry_after_at
             cache_size = len(self._quotes)
         def age_seconds(value):
             if not value:
@@ -147,6 +152,11 @@ class UpstoxMarketStream:
             "last_quote_at": last_quote_at,
             "last_quote_age_sec": round(quote_age, 2) if quote_age is not None else None,
             "last_error": last_error,
+            "last_handshake_status": last_handshake_status,
+            "retry_in_sec": (
+                round(max(0.0, retry_after_at - time.monotonic()), 1)
+                if retry_after_at is not None else 0.0
+            ),
             "quote_cache_size": cache_size,
         }
 
@@ -159,6 +169,30 @@ class UpstoxMarketStream:
             if remaining <= 0:
                 return
             await asyncio.sleep(min(0.1, remaining))
+
+    @staticmethod
+    def _handshake_status(exc):
+        """Return the HTTP status from websockets 12/13 handshake exceptions."""
+        status = getattr(exc, "status_code", None)
+        if status is None:
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+        try:
+            return int(status) if status is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _retry_delay(status, fallback):
+        """Avoid hammering Upstox when it rejects a WebSocket handshake."""
+        if status in (401, 403):
+            # Authentication/authorization failures are not transient network
+            # blips. Pause before requesting another single-use feed URL.
+            return 300.0
+        try:
+            return min(30.0, max(1.0, float(fallback)))
+        except (TypeError, ValueError):
+            return 5.0
 
     async def _run(self):
         delay = 1.0
@@ -179,6 +213,8 @@ class UpstoxMarketStream:
                         keys = list(self._keys)
                         self.connected = True
                         self.last_error = ""
+                        self.last_handshake_status = None
+                        self.retry_after_at = None
                     request = {
                         "guid": str(uuid.uuid4()),
                         "method": "sub",
@@ -199,16 +235,31 @@ class UpstoxMarketStream:
                             payload = payload.encode("utf-8")
                         self._consume(payload)
             except Exception as exc:
+                status = self._handshake_status(exc)
+                retry_delay = self._retry_delay(status, delay)
                 with self._lock:
                     self.connected = False
                     self.last_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+                    self.last_handshake_status = status
+                    self.retry_after_at = time.monotonic() + retry_delay
                     self.reconnects += 1
                 if not self._stop.is_set():
-                    # Include the provider's HTTP status/handshake reason. The
-                    # authorized redirect URI and bearer token are never logged.
-                    log.warning("Upstox market feed disconnected; reconnecting: %s", self.last_error)
-                    await self._wait_or_stop(delay)
-                    delay = min(30.0, delay * 2)
+                    # Never log the one-time authorized URI, query code, or bearer token.
+                    if status in (401, 403):
+                        log.error(
+                            "Upstox market feed handshake rejected (HTTP %s); "
+                            "cooling down %.0fs. REST candle scanning remains independent. "
+                            "Check Analytics Token validity and active feed connections (limit: 2).",
+                            status, retry_delay,
+                        )
+                        delay = 1.0
+                    else:
+                        log.warning(
+                            "Upstox market feed disconnected; retrying in %.1fs: %s",
+                            retry_delay, self.last_error,
+                        )
+                        delay = min(30.0, delay * 2)
+                    await self._wait_or_stop(retry_delay)
         with self._lock:
             self.connected = False
 
