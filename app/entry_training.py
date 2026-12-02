@@ -549,7 +549,7 @@ def format_daily_report(report):
     if recommendation.get("delay_minutes") is not None:
         lines.append(f"Research candidate: wait {recommendation['delay_minutes']} minutes · improvement {recommendation['improvement_r']:.2f}R")
     multi = report.get("multi_day") or {}
-    if multi.get("short_samples"):
+    if multi.get("short_samples") or multi.get("long_samples"):
         lines.append(f"Multi-day SHORT research: {multi['short_samples']} samples across {multi['sessions']} sessions")
         for side_label, key in (("SHORT", "short_entry_quality"), ("LONG", "long_entry_quality")):
             cohorts = multi.get(key) or {}
