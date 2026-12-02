@@ -15,13 +15,13 @@ Signal-only NSE F&O application. It does not place, modify or execute broker ord
 
 One production signal module, Normal only, runs on the fixed 150-symbol universe and completed 5-minute candle data.
 
-**Normal CALL setup:** completed 5m EMA9 > EMA21, close > session VWAP, ADX14 >= 20, then RSI14 crosses upward through 52.
+**Normal CALL setup:** completed 5m EMA9 > EMA21, close > session VWAP and ADX14 >= 20 create a silent 6/12 database candidate. A Telegram CALL is sent only after the score reaches 8/12 and +DI > -DI.
 
-**Normal PUT setup:** completed 5m EMA9 < EMA21, close < session VWAP, ADX14 >= 20, then RSI14 crosses downward through 42.
+**Normal PUT setup:** completed 5m EMA9 < EMA21, close < session VWAP and ADX14 >= 20 create a silent 6/12 database candidate. A Telegram PUT is sent only after the score reaches 8/12 and -DI > +DI.
 
-No 15m candles or higher-timeframe context are used in signal generation. ADX uses Wilder smoothing and N_ADX_MIN is hard-floored at 20. The 0–100 Normal score grades 5m EMA9/21 spread, 5m EMA21 slope, VWAP distance, ADX and RSI; DI, RVOL and candle-shape factors are not signal gates or score components.
+No 15m candles or higher-timeframe context are used in signal generation. The Normal score is 0–12: six binary 5m conditions each award exactly 2 points (EMA9/21 alignment, EMA21 slope, price/VWAP alignment, RSI above/below 50, ADX >= 20, and directional +DI/-DI). The early threshold is 6/12 and is database-only; the Telegram threshold is 8/12. ADX uses Wilder smoothing and N_ADX_MIN is hard-floored at 20. DI alignment is mandatory for a final alert. RVOL and candle-shape fields are not score inputs.
 
-Normal assigns a deterministic 0–100 quality score and applies one final score gate, N_SCORE_MIN (default 72). No separate OI or extra score gates are added.
+Normal assigns a deterministic 0–12 score with two gates: N_EARLY_SCORE_GATE (default 6) stores a silent candidate in the existing Neon normal_setup_state JSON; N_SCORE_GATE (default 8) permits a final signal only when the core EMA/VWAP/ADX and directional DI gates pass. RSI does not need to cross a threshold and the engine never waits for 12/12. The legacy N_SCORE_MIN variable is ignored. No separate OI or volume score gates are added.
 
 **Normal is the only strategy module.** The Momentum implementation and its runtime path have been removed. Legacy Momentum rows, if any, remain stored for historical reference but are no longer processed or included in Normal reports.
 
@@ -32,7 +32,7 @@ Default underlying reference levels:
 - TP1: 1.5R.
 - TP2: 2.0R.
 
-The first completed candle observed after startup is a baseline. A qualifying setup can arm a symbol; the same direction must remain valid and RSI must cross the relevant threshold before a signal is created. A signal enters a four-completed-bar cooldown. State is persisted in PostgreSQL. MFE, MAE and completed bars held are persisted per signal and calculated only from candles after the signal candle; the signal candle's pre-entry range is excluded. The state machine is implemented in app/engine.py and app/mod_normal.py.
+The first completed candle observed after startup is a baseline. A core EMA9/21 + VWAP + ADX setup (6/12) creates or updates a silent candidate in Neon; no Telegram message is sent. The candidate is monitored for the current candle plus two subsequent completed 5m candles. If its score reaches 8/12 and DI confirms direction while the core setup remains valid, one signal is persisted and one Telegram delivery is queued. Candidates that lose core alignment or expire are recorded in the persisted state. A confirmed signal blocks the next four completed 5m candles; the fifth subsequent candle can arm a fresh candidate if the gates still pass. A second database lookup against the last persisted same-direction signal independently enforces this cooldown if lifecycle state recovery is interrupted. Candidate score snapshots and lifecycle state survive process restarts. MFE, MAE and completed bars held are persisted per signal and calculated only from candles after the signal candle; the signal candle's pre-entry range is excluded. The state machine is implemented in app/engine.py and app/mod_normal.py.
 
 ## Universe and option selection — current behaviour
 
@@ -121,7 +121,8 @@ The values below match the committed `.env.example` template and the defaults in
 | `N_LAST_ENTRY` | `15:00` | Last entry time (IST) |
 | `N_SESSION_END` | `15:15` | Strategy session end (IST) |
 | `N_ADX_MIN` | `20` | ADX14 minimum; code enforces a hard floor of 20 |
-| `N_SCORE_MIN` | `72` | Single final Normal quality-score gate |
+| `N_EARLY_SCORE_GATE` | `6` | Silent candidate threshold (0–12); Neon only, no Telegram |
+| `N_SCORE_GATE` | `8` | Final Telegram signal threshold (0–12); DI confirmation remains mandatory |
 | `N_SL_ATR` | `1.2` | Stop distance in ATR multiples |
 | `N_TP1_R` | `1.5` | First target in R |
 | `N_TP2_R` | `2.0` | Second target in R |

@@ -1,7 +1,8 @@
-"""Normal-only NSE F&O strategy using completed 5-minute EMA 9/21, VWAP, RSI, ADX and ATR.
+"""Normal-only NSE F&O strategy using completed 5-minute EMA 9/21, VWAP,
+RSI, ADX and +DI/-DI. ATR is retained only for existing risk-level sizing.
 
-No higher-timeframe candles or filters are used. All entry decisions are made
-from completed 5-minute bars; options remain recommendations only.
+Early candidates are persisted silently by the engine. Only confirmed 8/12
+candidates can become signals; no RSI crossover wait or higher timeframe is used.
 """
 import math
 
@@ -10,6 +11,7 @@ import pandas as pd
 from .common import Ctx, Signal, SymbolInfo, round_tick
 from .config import NORMAL as C
 from .indicators import Features
+
 
 LONG_RSI_TRIGGER = 52.0
 SHORT_RSI_TRIGGER = 42.0
@@ -20,14 +22,13 @@ def _tick_round_directional(value: float, tick: float, direction: str) -> float:
     if not tick or tick <= 0:
         return round(value, 2)
     units = value / tick
-    # Small tolerance prevents binary floating-point noise at exact tick values.
     if direction == "down":
         return round(math.floor(units + 1e-10) * tick, 6)
     return round(math.ceil(units - 1e-10) * tick, 6)
 
 
 def setup_side(f: Features):
-    """Return direction from completed 5m EMA/VWAP alignment and ADX floor."""
+    """Core 6-point setup: completed 5m EMA alignment, VWAP and ADX."""
     if pd.isna(f.adx) or f.adx < C.adx_min:
         return 0
     if f.ema9 > f.ema21 and f.close > f.vwap:
@@ -37,53 +38,59 @@ def setup_side(f: Features):
     return 0
 
 
+def confirmation_gate(f: Features, side: int) -> bool:
+    """DI must agree before a candidate can become a Telegram signal."""
+    if side > 0:
+        return float(f.pdi) > float(f.mdi)
+    if side < 0:
+        return float(f.mdi) > float(f.pdi)
+    return False
+
+
+def score_breakdown(f: Features, side: int) -> dict:
+    """Six binary 5m conditions, exactly two points each (maximum 12)."""
+    if side not in (-1, 1):
+        raise ValueError("side must be 1 (LONG) or -1 (SHORT)")
+    conditions = {
+        "ema_9_21_alignment": (f.ema9 > f.ema21 if side > 0 else f.ema9 < f.ema21),
+        "ema_21_slope": (f.ema21_slope > 0 if side > 0 else f.ema21_slope < 0),
+        "vwap_alignment": (f.close > f.vwap if side > 0 else f.close < f.vwap),
+        "rsi_direction": (f.rsi > 50 if side > 0 else f.rsi < 50),
+        "adx_strength": f.adx >= C.adx_min,
+        "di_direction": confirmation_gate(f, side),
+    }
+    return {
+        name: {"passed": bool(passed), "points": 2 if passed else 0}
+        for name, passed in conditions.items()
+    }
+
+
+def score_signal(f: Features, side: int) -> int:
+    """Return the 0–12 directional score; each condition is worth 0 or 2."""
+    return sum(item["points"] for item in score_breakdown(f, side).values())
+
+
 def rsi_triggered(f: Features, side: int) -> bool:
-    """Require RSI to cross its directional trigger on the completed 5m bar."""
+    """Legacy diagnostic helper; live Normal entries no longer wait for RSI crosses."""
     if side > 0:
         return f.rsi_prev < LONG_RSI_TRIGGER <= f.rsi
     return f.rsi_prev > SHORT_RSI_TRIGGER >= f.rsi
 
 
-def score_signal(f: Features, side: int) -> int:
-    """Single 0-100 score using only 5m EMA spread/slope, VWAP, ADX and RSI."""
-    clamp = lambda value: max(0.0, min(1.0, float(value)))
-    trigger = LONG_RSI_TRIGGER if side > 0 else SHORT_RSI_TRIGGER
-
-    ema_spread_atr = side * (f.ema9 - f.ema21) / max(f.atr, 1e-9)
-    ema_slope_atr = side * f.ema21_slope / max(f.atr, 1e-9)
-    vwap_distance_atr = side * (f.close - f.vwap) / max(f.atr, 1e-9)
-
-    # Keep the same 100-point component weights and final score gate while
-    # replacing the removed 15m trend component with 5m EMA21 slope strength.
-    ema_score = 20.0 + 10.0 * clamp(ema_spread_atr)
-    slope_score = 15.0 + 5.0 * clamp(ema_slope_atr)
-    vwap_score = 10.0 + 5.0 * clamp(vwap_distance_atr / 1.5)
-    adx_score = 10.0 + 10.0 * clamp((f.adx - C.adx_min) / 25.0)
-    rsi_score = 5.0 + 10.0 * clamp((side * (f.rsi - trigger)) / 20.0)
-
-    return int(round(min(100.0, ema_score + slope_score + vwap_score
-                         + adx_score + rsi_score)))
-
-
 def evaluate(info: SymbolInfo, df: pd.DataFrame, f: Features, ctx: Ctx):
-    """Create one Normal signal after 5m trend setup and RSI confirmation."""
+    """Create a Normal signal at 8/12 only when the mandatory core and DI gates pass."""
     if not C.first_signal <= f.bar_end.time() <= C.last_entry and not ctx.ignore_time:
         return None, "time_window"
 
-    if pd.isna(f.adx) or f.adx < C.adx_min:
-        return None, "adx_min"
-
     side = setup_side(f)
-    if not side:
-        return None, "ema_vwap"
-
-    if not rsi_triggered(f, side):
-        return None, "rsi_cross"
+    if side == 0:
+        return None, "ema_vwap_adx"
 
     score = score_signal(f, side)
-    # Preserve one final score gate; no secondary score/OI/volume gates.
     if score < C.score_min:
         return None, "score_min"
+    if not confirmation_gate(f, side):
+        return None, "di_direction"
 
     if pd.isna(f.atr) or f.atr <= 0:
         return None, "invalid_atr"
@@ -92,8 +99,6 @@ def evaluate(info: SymbolInfo, df: pd.DataFrame, f: Features, ctx: Ctx):
             or not math.isfinite(C.tp2_r) or C.tp2_r <= C.tp1_r):
         return None, "invalid_risk_config"
 
-    # Round entry to the nearest tradable tick. Then derive targets from the
-    # actual tick-rounded stop distance, not the pre-rounded ATR distance.
     entry = round_tick(float(f.close), info.tick)
     raw_risk = C.sl_atr * float(f.atr)
     if side > 0:
@@ -118,17 +123,19 @@ def evaluate(info: SymbolInfo, df: pd.DataFrame, f: Features, ctx: Ctx):
             side < 0 and not sl > entry > tp1 > tp2):
         return None, "invalid_levels"
 
+    breakdown = score_breakdown(f, side)
     reasons = [
-        "Completed 5m EMA 9/21 trend aligned",
-        "Price confirmed on the correct side of session VWAP",
-        f"RSI crossed {LONG_RSI_TRIGGER:.0f}" if side > 0
-        else f"RSI crossed below {SHORT_RSI_TRIGGER:.0f}",
+        "Completed 5m EMA 9/21 alignment",
+        "Price on the correct side of session VWAP",
+        f"RSI {'above' if side > 0 else 'below'} 50"
+        if breakdown["rsi_direction"]["passed"] else "RSI confirmation not scored",
         f"ADX {f.adx:.1f} (minimum {C.adx_min:.0f})",
-        f"Final quality score {score}/100 (minimum {C.score_min})",
+        f"{'+DI' if side > 0 else '-DI'} leads",
+        f"Normal score {score}/12 (minimum {C.score_min})",
         f"ATR {f.atr:.2f}; stop {C.sl_atr:.2f}x ATR",
     ]
     return Signal(
         "normal", info.symbol, "LONG" if side > 0 else "SHORT",
         f.bar_ts, entry, sl, tp1, tp2, f.atr, score,
-        "ema_vwap_rsi_atr", reasons, info,
+        "normal_score_6_8", reasons, info,
     ), None

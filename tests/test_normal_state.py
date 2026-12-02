@@ -8,7 +8,8 @@ import pandas as pd
 from app import mod_normal
 from app import engine as engine_module
 from app.common import Signal, SymbolInfo
-from app.engine import Engine, SymbolState, _triggered_to_cooldown, _trigger_state_after_persist
+from app.engine import (Engine, SymbolState, _triggered_to_cooldown, _trigger_state_after_persist,
+                         _normal_candidate, _refresh_normal_candidate, _candidate_result)
 from app.db import MemoryStore
 
 
@@ -158,7 +159,9 @@ def test_cycle_commits_triggered_only_when_dispatch_persisted_signal(monkeypatch
     monkeypatch.setattr(engine_module, "add_indicators", lambda frame: frame)
     monkeypatch.setattr(engine_module, "compute_features", lambda _frame: features)
     monkeypatch.setattr(mod_normal, "setup_side", lambda _features: 1)
-    monkeypatch.setattr(mod_normal, "rsi_triggered", lambda _features, _side: True)
+    monkeypatch.setattr(mod_normal, "score_signal", lambda _features, _side: 8)
+    monkeypatch.setattr(mod_normal, "score_breakdown", lambda _features, _side: {})
+    monkeypatch.setattr(mod_normal, "confirmation_gate", lambda _features, _side: True)
     monkeypatch.setattr(mod_normal, "evaluate", lambda *_args: (signal, None))
 
     persisted = [False]
@@ -266,23 +269,43 @@ def test_cooldown_counts_four_completed_bars_before_rearming_after_invalidation(
     assert (state["phase"], state["cooldown_remaining"]) == ("IDLE", 0)
 
 
-def test_cooldown_does_not_rearm_while_original_setup_remains_valid():
+def test_four_completed_candles_are_blocked_even_if_alignment_remains_valid():
     from app.engine import _cooldown_state_after_bar
 
     state = {
         "phase": "COOLDOWN", "side": -1,
-        "cooldown_remaining": 3, "invalidated": False,
+        "cooldown_remaining": 4, "invalidated": False,
     }
-    for expected in (2, 1, 0):
+    for expected in (3, 2, 1):
         state = _cooldown_state_after_bar(state, current_side=-1)
         assert state["phase"] == "COOLDOWN"
         assert state["cooldown_remaining"] == expected
-        assert state["invalidated"] is False
 
-    # Once the setup invalidates, an expired cooldown can re-arm immediately.
-    state = _cooldown_state_after_bar(state, current_side=0)
+    # The fourth completed candle ends cooldown; the next candle is eligible.
+    state = _cooldown_state_after_bar(state, current_side=-1)
     assert state == {
         "phase": "IDLE", "side": 0,
         "cooldown_remaining": 0, "invalidated": False,
     }
+
+
+def test_candidate_snapshots_and_status_are_restart_safe_json_state():
+    first = SimpleNamespace(bar_ts=pd.Timestamp("2026-11-19T10:00:00+05:30"), close=100.0)
+    second = SimpleNamespace(bar_ts=pd.Timestamp("2026-11-19T10:05:00+05:30"), close=101.0)
+    third = SimpleNamespace(bar_ts=pd.Timestamp("2026-11-19T10:10:00+05:30"), close=102.0)
+    module = SimpleNamespace(
+        score_signal=lambda _features, _side: 6,
+        score_breakdown=lambda _features, _side: {"core": {"passed": True, "points": 6}},
+    )
+
+    candidate = _normal_candidate("TEST", 1, first, module)
+    candidate = _refresh_normal_candidate(candidate, second, module)
+    candidate = _refresh_normal_candidate(candidate, third, module)
+    result = _candidate_result(candidate, "EXPIRED", "confirmation_window_expired")
+
+    assert candidate["age_bars"] == 2
+    assert len(candidate["history"]) == 3
+    assert result["status"] == "EXPIRED"
+    assert result["reason"] == "confirmation_window_expired"
+    assert result["candidate_id"].startswith("normal:TEST:1:")
 

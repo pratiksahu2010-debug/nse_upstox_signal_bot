@@ -123,7 +123,7 @@ def _find_signal_case():
         for t in [t for t in df.index if t.date() == df.index[-1].date()][5:]:
             sub = ind.loc[:t]
             f = compute_features(sub)
-            if f and mod_normal.evaluate(info, sub, f, Ctx())[0]:
+            if f and mod_normal.setup_side(f):
                 return df, t
     raise AssertionError("no synthetic signal found")
 
@@ -142,7 +142,10 @@ def test_engine_end_to_end_dedupe_and_cooldown(monkeypatch):
     df, t = _find_signal_case()
     monkeypatch.setattr(mod_normal, "evaluate", _always_normal_signal)
     monkeypatch.setattr(mod_normal, "setup_side", lambda f: 1)
-    monkeypatch.setattr(mod_normal, "rsi_triggered", lambda f, side: f.bar_ts > pd.Timestamp(t).tz_convert(IST) + pd.Timedelta(minutes=5))
+    cutoff = pd.Timestamp(t).tz_convert(IST) + pd.Timedelta(minutes=5)
+    monkeypatch.setattr(mod_normal, "score_signal", lambda f, side: 6 if f.bar_ts <= cutoff else 8)
+    monkeypatch.setattr(mod_normal, "score_breakdown", lambda f, side: {})
+    monkeypatch.setattr(mod_normal, "confirmation_gate", lambda f, side: True)
     now = t + timedelta(minutes=5, seconds=7)
     info = SymbolInfo("TEST", "K", "normal", lot=100, underlying="TEST")
     uni = _test_universe(info, now)
@@ -251,7 +254,10 @@ def test_engine_retries_failed_telegram_delivery_without_duplicate_signal(monkey
     df, t = _find_signal_case()
     monkeypatch.setattr(mod_normal, "evaluate", _always_normal_signal)
     monkeypatch.setattr(mod_normal, "setup_side", lambda f: 1)
-    monkeypatch.setattr(mod_normal, "rsi_triggered", lambda f, side: f.bar_ts > pd.Timestamp(t).tz_convert(IST) + pd.Timedelta(minutes=5))
+    cutoff = pd.Timestamp(t).tz_convert(IST) + pd.Timedelta(minutes=5)
+    monkeypatch.setattr(mod_normal, "score_signal", lambda f, side: 6 if f.bar_ts <= cutoff else 8)
+    monkeypatch.setattr(mod_normal, "score_breakdown", lambda f, side: {})
+    monkeypatch.setattr(mod_normal, "confirmation_gate", lambda f, side: True)
     now = t + timedelta(minutes=5, seconds=7)
     info = SymbolInfo("TEST", "K", "normal", lot=100, underlying="TEST")
     uni = _test_universe(info, now)

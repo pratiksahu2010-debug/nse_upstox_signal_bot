@@ -51,7 +51,9 @@ def test_outcome_write_failure_does_not_abort_new_signal_scan(monkeypatch):
     monkeypatch.setattr(engine_module, "measure_target_times", lambda *_args: (None, None))
     monkeypatch.setattr(engine_module, "OPTION_PREMIUM_TRACKING", False)
     monkeypatch.setattr(mod_normal, "setup_side", lambda _features: 1)
-    monkeypatch.setattr(mod_normal, "rsi_triggered", lambda _features, _side: True)
+    monkeypatch.setattr(mod_normal, "score_signal", lambda _features, _side: 8)
+    monkeypatch.setattr(mod_normal, "score_breakdown", lambda _features, _side: {})
+    monkeypatch.setattr(mod_normal, "confirmation_gate", lambda _features, _side: True)
     monkeypatch.setattr(mod_normal, "evaluate", lambda *_args: (signal, None))
 
     def dispatch(module, _cfg, candidates, _now, _force, diag):

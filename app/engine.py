@@ -52,15 +52,41 @@ def dispatch_bar_is_fresh(bar_ts, now: datetime) -> bool:
         return False
 
 
-def _recover_normal_state_after_gap(state: dict, gap: pd.Timedelta) -> tuple[dict, bool]:
-    """Reset an out-of-sequence lifecycle without dropping the current candle.
+def signal_cooldown_active(bar_ts, last_signal_ts, cooldown_bars: int) -> bool:
+    """Return true through the Nth completed candle after the last same-side signal."""
+    if not last_signal_ts or int(cooldown_bars or 0) <= 0:
+        return False
+    try:
+        current = pd.Timestamp(bar_ts)
+        previous = pd.Timestamp(last_signal_ts)
+        current = current.tz_localize(IST) if current.tzinfo is None else current.tz_convert(IST)
+        previous = previous.tz_localize(IST) if previous.tzinfo is None else previous.tz_convert(IST)
+        return abs(current - previous) <= pd.Timedelta(
+            minutes=ENGINE.candle_min * int(cooldown_bars)
+        )
+    except (TypeError, ValueError, OverflowError):
+        # An unreadable persisted timestamp must not disable duplicate protection.
+        return True
 
-    A missed scan boundary invalidates the old ARMED/TRIGGERED/COOLDOWN cursor.
-    The caller must still evaluate the current completed candle as a fresh IDLE
-    state; returning the reset flag keeps diagnostics explicit.
-    """
+
+def _recover_normal_state_after_gap(state: dict, gap: pd.Timedelta) -> tuple[dict, bool]:
+    """Discard stale candidates but never let a missed scan bypass alert cooldown."""
     if gap == pd.Timedelta(minutes=ENGINE.candle_min):
         return dict(state), False
+    steps = max(1, int(gap.total_seconds() // (ENGINE.candle_min * 60)))
+    phase = state.get("phase")
+    if phase in ("TRIGGERED", "COOLDOWN"):
+        # The current bar is processed below, so consume only bars missed between
+        # the persisted bar and the current bar. Unknown gaps never reset cooldown.
+        remaining = 4 if phase == "TRIGGERED" else int(state.get("cooldown_remaining", 0))
+        remaining = max(0, remaining - max(0, steps - 1))
+        return {
+            "phase": "COOLDOWN",
+            "side": int(state.get("side", 0) or 0),
+            "cooldown_remaining": remaining,
+            # We cannot infer whether the setup invalidated during missing bars.
+            "invalidated": bool(state.get("invalidated", False)),
+        }, True
     return {
         "phase": "IDLE",
         "side": 0,
@@ -84,12 +110,10 @@ def _triggered_to_cooldown(state: dict, current_side: int) -> dict:
 
 
 def _cooldown_state_after_bar(state: dict, current_side: int) -> dict:
-    """Advance one completed 5m cooldown bar; re-arm only after expiry and invalidation."""
+    """Block exactly four completed candles; the following candle can arm afresh."""
     next_state = dict(state)
-    side = int(state.get("side", 0) or 0)
-    invalidated = bool(state.get("invalidated", False)) or int(current_side or 0) != side
     remaining = max(0, int(state.get("cooldown_remaining", 0)) - 1)
-    if remaining == 0 and invalidated:
+    if remaining == 0:
         next_state.update({
             "phase": "IDLE",
             "side": 0,
@@ -99,9 +123,10 @@ def _cooldown_state_after_bar(state: dict, current_side: int) -> dict:
     else:
         next_state.update({
             "phase": "COOLDOWN",
-            "side": side,
+            "side": int(state.get("side", 0) or 0),
             "cooldown_remaining": remaining,
-            "invalidated": invalidated,
+            "invalidated": bool(state.get("invalidated", False))
+                or int(current_side or 0) != int(state.get("side", 0) or 0),
         })
     return next_state
 
@@ -118,6 +143,65 @@ def _trigger_state_after_persist(state: dict, persisted: bool) -> dict:
         })
         result.pop("trigger_bar", None)
     return result
+
+
+def _normal_candidate(symbol: str, side: int, features, module) -> dict:
+    """Build a JSON-safe candidate snapshot stored in normal_setup_state."""
+    score = int(module.score_signal(features, side))
+    breakdown = module.score_breakdown(features, side)
+    snapshot = {
+        key: (value.isoformat() if hasattr(value, "isoformat") else value)
+        for key, value in vars(features).items()
+    }
+    snapshot.update({"score": score, "score_breakdown": breakdown})
+    origin = features.bar_ts.isoformat()
+    return {
+        "candidate_id": f"normal:{symbol}:{side}:{origin}",
+        "side": int(side),
+        "origin_bar": origin,
+        "age_bars": 0,
+        "score": score,
+        "score_breakdown": breakdown,
+        "history": [snapshot],
+    }
+
+
+def _refresh_normal_candidate(candidate: dict, features, module) -> dict:
+    """Append one completed-candle score snapshot and increment candidate age."""
+    updated = dict(candidate)
+    side = int(updated["side"])
+    score = int(module.score_signal(features, side))
+    breakdown = module.score_breakdown(features, side)
+    snapshot = {
+        key: (value.isoformat() if hasattr(value, "isoformat") else value)
+        for key, value in vars(features).items()
+    }
+    snapshot.update({"score": score, "score_breakdown": breakdown})
+    history = list(updated.get("history") or [])
+    history.append(snapshot)
+    updated.update({
+        "age_bars": int(updated.get("age_bars", 0)) + 1,
+        "score": score,
+        "score_breakdown": breakdown,
+        "history": history[-3:],
+        "last_bar": features.bar_ts.isoformat(),
+    })
+    return updated
+
+
+def _candidate_result(candidate: dict, status: str, reason: str = "") -> dict:
+    """Compact durable outcome for the latest early candidate."""
+    return {
+        "candidate_id": candidate.get("candidate_id"),
+        "side": candidate.get("side"),
+        "origin_bar": candidate.get("origin_bar"),
+        "last_bar": candidate.get("last_bar", candidate.get("origin_bar")),
+        "age_bars": candidate.get("age_bars", 0),
+        "score": candidate.get("score", 0),
+        "status": status,
+        "reason": reason,
+        "history": list(candidate.get("history") or [])[-3:],
+    }
 
 
 @dataclass
@@ -597,69 +681,118 @@ class Engine:
                 gap=f.bar_ts-last_bar
                 state, gap_reset = _recover_normal_state_after_gap(state, gap)
                 if gap_reset:
-                    # Keep the current completed candle eligible for a fresh
-                    # setup evaluation after recovery from a missed scan.
-                    phase="IDLE"
-                    side=0
+                    # Stale ARMED candidates reset, but persisted cooldown remains
+                    # active so a missed scan/restart cannot bypass duplicate protection.
+                    phase = state.get("phase", "IDLE")
+                    side = int(state.get("side", 0) or 0)
                     d["rejects"]["state_gap_reset"] += 1
+                def arm_candidate(candidate_side):
+                    candidate = _normal_candidate(sym, candidate_side, f, mod)
+                    if candidate["score"] < cfg.early_score_min:
+                        d["rejects"]["candidate_below_early_score"] += 1
+                        return None
+                    return {
+                        "phase": "ARMED",
+                        "side": candidate_side,
+                        "armed_bar": f.bar_ts.isoformat(),
+                        "cooldown_remaining": 0,
+                        "invalidated": False,
+                        "candidate": candidate,
+                    }
+
+                def try_confirm(candidate_state):
+                    candidate = candidate_state.get("candidate") or {}
+                    if int(candidate.get("score", 0)) < cfg.score_min:
+                        return False
+                    if not mod.confirmation_gate(f, side):
+                        d["rejects"]["candidate_waiting_di"] += 1
+                        return False
+                    try:
+                        sig, why = mod.evaluate(st.info, ind, f, Ctx(ignore_time=force))
+                    except Exception:
+                        sig, why = None, "eval_error"
+                        log.exception("evaluate %s/%s failed", module, sym)
+                    if sig is None:
+                        d["rejects"][why or "candidate_not_confirmed"] += 1
+                        return False
+                    history = list(candidate.get("history") or [])[-3:]
+                    sig.indicator_snapshot = dict(history[-1] if history else {})
+                    sig.indicator_snapshot.update({
+                        "candidate_id": candidate.get("candidate_id"),
+                        "candidate_origin_bar": candidate.get("origin_bar"),
+                        "candidate_age_bars": candidate.get("age_bars", 0),
+                        "candidate_history": history,
+                    })
+                    cands.append(sig)
+                    candidate_state.update({
+                        "phase": "TRIGGERED",
+                        "side": side,
+                        "trigger_bar": f.bar_ts.isoformat(),
+                        "cooldown_remaining": 4,
+                        "invalidated": False,
+                        "last_candidate": _candidate_result(candidate, "CONFIRMED"),
+                    })
+                    candidate_state.pop("candidate", None)
+                    candidate_state["last_bar"] = f.bar_ts.isoformat()
+                    pending_trigger_states[(sym, f.bar_ts.isoformat())] = dict(candidate_state)
+                    d["rejects"]["candidate_confirmed"] += 1
+                    return True
+
                 if phase == "IDLE":
-                    side=mod.setup_side(f)
+                    side = mod.setup_side(f)
                     if side:
-                        state.update({"phase":"ARMED","side":side,"armed_bar":f.bar_ts.isoformat(),"cooldown_remaining":0,"invalidated":False})
-                        # Do not discard an RSI cross that occurs on the same
-                        # completed candle that first establishes the trend setup.
-                        # Requiring a later cross can miss the cleanest breakout bar.
-                        if mod.rsi_triggered(f, side):
-                            try:
-                                sig,why=mod.evaluate(st.info,ind,f,Ctx(ignore_time=force))
-                            except Exception:
-                                sig,why=None,"eval_error"
-                                log.exception("evaluate %s/%s failed",module,sym)
-                            if sig is not None:
-                                sig.indicator_snapshot = {
-                                    k: (v.isoformat() if hasattr(v, "isoformat") else v)
-                                    for k, v in vars(f).items()
-                                }
-                                cands.append(sig)
-                                state.update({"phase":"TRIGGERED","side":side,"trigger_bar":f.bar_ts.isoformat(),"cooldown_remaining":4,"invalidated":False})
-                                state["last_bar"] = f.bar_ts.isoformat()
-                                pending_trigger_states[(sym, f.bar_ts.isoformat())] = dict(state)
-                                d["rejects"]["rsi_triggered_same_bar"] += 1
-                            else:
-                                state.update({"phase":"IDLE","side":0,"invalidated":False})
-                                d["rejects"][why or "trigger_rejected"] += 1
+                        armed = arm_candidate(side)
+                        if armed is not None:
+                            state.update(armed)
+                            if not try_confirm(state):
+                                d["rejects"]["candidate_armed"] += 1
                         else:
-                            d["rejects"]["setup_armed"] += 1
-                    else: d["rejects"]["setup_not_armed"] += 1
+                            state.update({"phase": "IDLE", "side": 0, "candidate": None})
+                    else:
+                        d["rejects"]["setup_not_armed"] += 1
                 elif phase == "ARMED":
-                    current_side=mod.setup_side(f)
+                    current_side = mod.setup_side(f)
+                    candidate = state.get("candidate")
                     if current_side != side:
-                        state.update({"phase":"IDLE","side":0,"invalidated":False})
-                        d["rejects"]["armed_setup_invalidated"] += 1
-                    elif mod.rsi_triggered(f,side):
-                        try: sig,why=mod.evaluate(st.info,ind,f,Ctx(ignore_time=force))
-                        except Exception:
-                            sig,why=None,"eval_error"; log.exception("evaluate %s/%s failed",module,sym)
-                        if sig is not None:
-                            sig.indicator_snapshot = {
-                                k: (v.isoformat() if hasattr(v, "isoformat") else v)
-                                for k, v in vars(f).items()
-                            }
-                            cands.append(sig)
-                            state.update({"phase":"TRIGGERED","side":side,"trigger_bar":f.bar_ts.isoformat(),"cooldown_remaining":4,"invalidated":False})
-                            # The durable snapshot must advance its candle cursor
-                            # with the trigger itself; otherwise the next candle
-                            # appears to have a 10-minute gap and resets cooldown.
-                            state["last_bar"] = f.bar_ts.isoformat()
-                            pending_trigger_states[(sym, f.bar_ts.isoformat())] = dict(state)
-                            d["rejects"]["rsi_triggered"] += 1
+                        if candidate:
+                            state["last_candidate"] = _candidate_result(
+                                candidate, "INVALIDATED", "core_alignment_lost"
+                            )
+                        state.update({
+                            "phase": "IDLE", "side": 0, "candidate": None,
+                            "cooldown_remaining": 0, "invalidated": False,
+                        })
+                        d["rejects"]["candidate_invalidated"] += 1
+                        # A genuinely opposite setup may start a new candidate on this bar.
+                        if current_side:
+                            side = current_side
+                            armed = arm_candidate(side)
+                            if armed is not None:
+                                state.update(armed)
+                                if not try_confirm(state):
+                                    d["rejects"]["candidate_armed"] += 1
+                    else:
+                        if not candidate:
+                            candidate = _normal_candidate(sym, side, f, mod)
                         else:
-                            state.update({"phase":"IDLE","side":0,"invalidated":False})
-                            d["rejects"][why or "trigger_rejected"] += 1
-                    else: d["rejects"]["armed_waiting_rsi"] += 1
+                            candidate = _refresh_normal_candidate(candidate, f, mod)
+                        state["candidate"] = candidate
+                        if try_confirm(state):
+                            pass
+                        elif int(candidate.get("age_bars", 0)) >= cfg.candidate_expiry_bars:
+                            state["last_candidate"] = _candidate_result(
+                                candidate, "EXPIRED", "confirmation_window_expired"
+                            )
+                            state.update({
+                                "phase": "IDLE", "side": 0, "candidate": None,
+                                "cooldown_remaining": 0, "invalidated": False,
+                            })
+                            d["rejects"]["candidate_expired"] += 1
+                        else:
+                            d["rejects"]["candidate_monitoring"] += 1
                 elif phase == "TRIGGERED":
                     # The trigger candle is persisted independently. The next
-                    # completed candle begins the existing four-bar cooldown.
+                    # completed candle begins the four-bar cooldown.
                     state = _triggered_to_cooldown(state, mod.setup_side(f))
                     d["rejects"]["triggered_to_cooldown"] += 1
                 elif phase == "COOLDOWN":
@@ -669,7 +802,7 @@ class Engine:
                     else:
                         d["rejects"]["cooldown_locked"] += 1
                 else:
-                    state={"phase":"IDLE","side":0,"cooldown_remaining":0,"invalidated":False}
+                    state = {"phase": "IDLE", "side": 0, "cooldown_remaining": 0, "invalidated": False}
                     d["rejects"]["unknown_state_reset"] += 1
                 state["last_bar"]=f.bar_ts.isoformat()
                 if (sym, f.bar_ts.isoformat()) not in pending_trigger_states:
@@ -760,9 +893,7 @@ class Engine:
             if cd:
                 last = self.store.last_signal_ts(module, sig.symbol, sig.side)
                 if last is not None:
-                    lt = pd.Timestamp(last)
-                    lt = lt.tz_localize(IST) if lt.tzinfo is None else lt.tz_convert(IST)
-                    if abs(sig.bar_ts - lt) < timedelta(minutes=ENGINE.candle_min * cd):
+                    if signal_cooldown_active(sig.bar_ts, last, cd):
                         d["rejects"]["cooldown"] += 1
                         continue
             sig.forced = force
