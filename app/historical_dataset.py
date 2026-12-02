@@ -12,7 +12,8 @@ import json
 import logging
 import os
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Iterable
 
@@ -94,12 +95,24 @@ def _normalise_frame(frame: pd.DataFrame) -> pd.DataFrame:
 
 def quality_summary(frame: pd.DataFrame) -> dict:
     """Report observed-session completeness without assuming weekends/holidays traded."""
+    if frame is None or frame.empty:
+        return {
+            "bars": 0, "observed_sessions": 0, "complete_sessions": 0,
+            "partial_sessions": {}, "duplicate_timestamps": 0,
+            "intra_session_gaps": [], "calendar_gap_detection": False,
+        }
+    raw_stamps = (
+        pd.to_datetime(frame["timestamp"], errors="coerce", utc=True)
+        if "timestamp" in frame.columns
+        else pd.to_datetime(frame.index, errors="coerce", utc=True)
+    )
+    duplicate_count = int(raw_stamps.duplicated().sum())
     data = _normalise_frame(frame)
     if data.empty:
         return {
             "bars": 0, "observed_sessions": 0, "complete_sessions": 0,
-            "partial_sessions": [], "duplicate_timestamps": 0,
-            "intra_session_gaps": [],
+            "partial_sessions": {}, "duplicate_timestamps": duplicate_count,
+            "intra_session_gaps": [], "calendar_gap_detection": False,
         }
     stamps = pd.to_datetime(data["timestamp"], utc=True).dt.tz_convert("Asia/Kolkata")
     day_groups = {}
@@ -122,7 +135,7 @@ def quality_summary(frame: pd.DataFrame) -> dict:
         "observed_sessions": len(day_groups),
         "complete_sessions": sum(1 for x in day_groups.values() if x["complete"]),
         "partial_sessions": partial,
-        "duplicate_timestamps": int(stamps.duplicated().sum()),
+        "duplicate_timestamps": duplicate_count,
         "intra_session_gaps": [
             {"date": day, "missing_times": info["missing_bars"]}
             for day, info in partial.items() if info["missing_bars"]
@@ -277,6 +290,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.from_date > args.to_date:
         parser.error("--from-date must be on or before --to-date")
+    # Historical endpoints can include an unfinished current-session candle.
+    # Requiring a prior local date keeps the exported research set completed-bar only.
+    if args.to_date >= datetime.now(ZoneInfo("Asia/Kolkata")).date():
+        parser.error("--to-date must be before today's date in Asia/Kolkata; collect only completed historical sessions")
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     client = UpstoxClient()
     if not getattr(client, "_token", ""):
