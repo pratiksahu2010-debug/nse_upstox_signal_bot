@@ -152,3 +152,33 @@ def test_invalid_signal_direction_or_target_is_not_trained():
 
     assert _signal_record(1, InvalidSide(stamp)) is None
     assert _signal_record(2, InvalidTarget(stamp)) is None
+
+
+def test_multiday_short_cohorts_use_saved_indicator_snapshot():
+    from app.entry_training import build_multiday_report
+
+    sessions = [{
+        "date": "2026-12-01",
+        "signals": {
+            "1": {
+                "side": "SHORT",
+                "indicators": {
+                    "rsi": 34.0, "rvol": 0.7, "adx": 31.0,
+                    "adx_prev2": 35.0, "cross_age": 12,
+                },
+                "results": {"0": {"net_r": -1.0, "first_hit": "SL"}},
+            },
+            "2": {
+                "side": "LONG",
+                "indicators": {"rsi": 65.0, "rvol": 1.5},
+                "results": {"0": {"net_r": 1.5, "first_hit": "TP1"}},
+            },
+        },
+    }]
+    report = build_multiday_report(sessions)
+    assert report["short_samples"] == 1
+    assert report["by_rsi"]["30-40"]["mean_net_r"] == -1.0
+    assert report["by_rvol"]["<1.0"]["sl_first"] == 1
+    assert report["by_adx_slope"]["falling"]["samples"] == 1
+    assert report["by_trend_age"]["4+_bars"]["samples"] == 1
+    assert report["live_strategy_changed"] is False
