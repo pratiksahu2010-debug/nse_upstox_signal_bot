@@ -878,7 +878,7 @@ class Engine:
                 if last is not None:
                     lt = pd.Timestamp(last)
                     lt = lt.tz_localize(IST) if lt.tzinfo is None else lt.tz_convert(IST)
-                    if abs(sig.bar_ts - lt) < timedelta(minutes=ENGINE.candle_min * cd):
+                    if abs(sig.bar_ts - lt) <= timedelta(minutes=ENGINE.candle_min * cd):
                         d["rejects"]["cooldown"] += 1
                         continue
             sig.forced = force
