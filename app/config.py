@@ -131,8 +131,8 @@ class NormalCfg:
     sl_atr: float = _f("N_SL_ATR", 1.2)
     tp1_r: float = _f("N_TP1_R", 1.5)
     tp2_r: float = _f("N_TP2_R", 2.0)
-    # Per-symbol lifecycle enforces the four-completed-bar cooldown.
-    cooldown_bars: int = 0
+    # Persisted state machine plus DB last-signal check enforce four completed bars.
+    cooldown_bars: int = 4
     daily_cap: int = _i("N_DAILY_CAP", 1000)
     per_cycle_top: int = _i("N_PER_CYCLE_TOP", 1000)
 
