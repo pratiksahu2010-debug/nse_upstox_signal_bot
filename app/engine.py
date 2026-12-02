@@ -665,10 +665,10 @@ class Engine:
                 gap=f.bar_ts-last_bar
                 state, gap_reset = _recover_normal_state_after_gap(state, gap)
                 if gap_reset:
-                    # Keep the current completed candle eligible for a fresh
-                    # setup evaluation after recovery from a missed scan.
-                    phase="IDLE"
-                    side=0
+                    # Stale ARMED candidates reset, but persisted cooldown remains
+                    # active so a missed scan/restart cannot bypass duplicate protection.
+                    phase = state.get("phase", "IDLE")
+                    side = int(state.get("side", 0) or 0)
                     d["rejects"]["state_gap_reset"] += 1
                 def arm_candidate(candidate_side):
                     candidate = _normal_candidate(sym, candidate_side, f, mod)
