@@ -1,17 +1,22 @@
-"""Build a complete research CSV from the exact live 150-symbol resolver.
+"""Build a validated historical-research instrument CSV from the live universe.
 
-The resulting CSV is directly consumable by download_historical_5m.py.
-Stocks use the live cash-equity candle key; indices use the same index-futures
-key used by the live scanner. The script fails closed on any partial universe.
+The default mode requires the complete live 150-symbol universe, including
+point-in-time index futures. --stocks-only resolves the 144 approved stock
+underlyings to their NSE_EQ cash keys and deliberately excludes indices. This
+is the safe mode for multi-month historical candles until expiry-aware index
+futures rollover is implemented.
 """
 import argparse
 import csv
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from app import symbols
-from app.universe import build_universe
+from app.config import IST
+from app.universe import build_universe, resolve_nse
+from app.upstox import stream_master
 
 FIELDS = [
     "symbol",
@@ -24,7 +29,7 @@ FIELDS = [
 ]
 
 
-def manifest_rows(universe):
+def manifest_rows(universe, stocks_only: bool = False):
     """Validate and serialize the exact configured universe in stable order."""
     if not universe.ready:
         raise ValueError(
@@ -37,13 +42,14 @@ def manifest_rows(universe):
             raise ValueError(f"duplicate resolved symbol: {item.symbol}")
         by_symbol[item.symbol] = item
 
-    expected = list(symbols.FIXED_FNO_SYMBOLS)
+    expected = list(symbols.FIXED_STOCK_SYMBOLS if stocks_only else symbols.FIXED_FNO_SYMBOLS)
+    expected_count = len(expected)
     missing = sorted(set(expected) - set(by_symbol))
     unexpected = sorted(set(by_symbol) - set(expected))
-    if len(by_symbol) != symbols.EXPECTED_UNIVERSE_SIZE or missing or unexpected:
+    if len(by_symbol) != expected_count or missing or unexpected:
         raise ValueError(
             f"resolved universe mismatch: count={len(by_symbol)}, "
-            f"missing={missing}, unexpected={unexpected}"
+            f"expected={expected_count}, missing={missing}, unexpected={unexpected}"
         )
 
     rows = []
@@ -51,13 +57,16 @@ def manifest_rows(universe):
     for name in expected:
         item = by_symbol[name]
         key = (item.key or "").strip()
-        expected_segment = "NSE_FO" if item.is_index else "NSE_EQ"
+        is_index = bool(item.is_index)
+        if stocks_only and is_index:
+            raise ValueError(f"{name}: index unexpectedly present in stocks-only manifest")
+        expected_segment = "NSE_FO" if is_index else "NSE_EQ"
         if not key or "|" not in key:
             raise ValueError(f"{name}: missing or malformed instrument_key")
         segment, _identifier = key.split("|", 1)
         if segment != expected_segment:
             raise ValueError(
-                f"{name}: expected {expected_segment} candle key, got {segment}"
+                f"{name}: expected {expected_segment}, got {segment}"
             )
         if key in seen_keys:
             raise ValueError(f"duplicate instrument_key: {key}")
@@ -65,11 +74,11 @@ def manifest_rows(universe):
         rows.append({
             "symbol": name,
             "instrument_key": key,
-            "price_source": "index_future" if item.is_index else "cash_equity",
+            "price_source": "index_future" if is_index else "cash_equity",
             "segment": segment,
-            "instrument_type": "FUT" if item.is_index else "EQ",
-            "expiry": item.expiry if item.is_index else "",
-            "is_index": "true" if item.is_index else "false",
+            "instrument_type": "FUT" if is_index else "EQ",
+            "expiry": item.expiry if is_index else "",
+            "is_index": "true" if is_index else "false",
         })
     return rows
 
@@ -95,14 +104,25 @@ def parse_args(argv=None):
         "--output", type=Path, default=Path("research_instruments.csv"),
         help="output CSV path (default: research_instruments.csv)",
     )
+    parser.add_argument(
+        "--stocks-only", action="store_true",
+        help="resolve only the 144 approved stock cash-equity instruments; exclude index futures",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
     try:
-        universe = build_universe()
-        rows = manifest_rows(universe)
+        if args.stocks_only:
+            rows = stream_master("NSE")
+            universe = resolve_nse(
+                rows, datetime.now(IST), symbols.FIXED_STOCK_SYMBOLS, [],
+                require_options=True,
+            )
+        else:
+            universe = build_universe()
+        rows = manifest_rows(universe, stocks_only=args.stocks_only)
         write_manifest(rows, args.output)
     except Exception as exc:
         print(f"Instrument manifest not written: {exc}", file=sys.stderr)
