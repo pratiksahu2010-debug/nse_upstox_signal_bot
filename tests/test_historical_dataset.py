@@ -84,3 +84,15 @@ def test_collector_resumes_successful_chunks_and_records_manifest(tmp_path):
     assert len(saved) == 2
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     assert manifest["indices_included"] is False
+
+
+def test_quality_summary_accepts_full_session_and_counts_duplicate_rows():
+    times = pd.date_range("2026-11-03 09:15", periods=75, freq="5min", tz="Asia/Kolkata")
+    frame = pd.DataFrame({
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 1000,
+    }, index=times)
+    frame = pd.concat([frame, frame.iloc[[0]]])
+    report = quality_summary(frame)
+    assert report["bars"] == 75
+    assert report["complete_sessions"] == 1
+    assert report["duplicate_timestamps"] == 1
