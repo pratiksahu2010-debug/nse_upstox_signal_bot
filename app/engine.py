@@ -93,12 +93,10 @@ def _triggered_to_cooldown(state: dict, current_side: int) -> dict:
 
 
 def _cooldown_state_after_bar(state: dict, current_side: int) -> dict:
-    """Advance one completed 5m cooldown bar; re-arm only after expiry and invalidation."""
+    """Block exactly four completed candles; the following candle can arm afresh."""
     next_state = dict(state)
-    side = int(state.get("side", 0) or 0)
-    invalidated = bool(state.get("invalidated", False)) or int(current_side or 0) != side
     remaining = max(0, int(state.get("cooldown_remaining", 0)) - 1)
-    if remaining == 0 and invalidated:
+    if remaining == 0:
         next_state.update({
             "phase": "IDLE",
             "side": 0,
@@ -108,9 +106,10 @@ def _cooldown_state_after_bar(state: dict, current_side: int) -> dict:
     else:
         next_state.update({
             "phase": "COOLDOWN",
-            "side": side,
+            "side": int(state.get("side", 0) or 0),
             "cooldown_remaining": remaining,
-            "invalidated": invalidated,
+            "invalidated": bool(state.get("invalidated", False))
+                or int(current_side or 0) != int(state.get("side", 0) or 0),
         })
     return next_state
 
