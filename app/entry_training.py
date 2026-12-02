@@ -15,6 +15,8 @@ from .config import ENTRY_TRAINING_ENABLED, TRAINING_COST_R, IST
 log = logging.getLogger("entry_training")
 
 _STATE_KEY = "entry_timing_training_session"
+_HISTORY_KEY = "entry_timing_training_history"
+_MAX_HISTORY_SESSIONS = 10
 _ENABLED_KEY = "entry_timing_training_enabled"
 _MAX_SIGNALS = 150
 _DELAY_BARS = (0, 1, 2)
@@ -32,6 +34,17 @@ def _state(store):
 def _save(store, state):
     from .telegram_polling import set_persistent_state
     set_persistent_state(store, _STATE_KEY, state)
+
+
+def _archive_session(store, session):
+    """Keep the last ten completed research sessions; never touch live signals."""
+    from .telegram_polling import get_persistent_state, set_persistent_state
+    history = get_persistent_state(store, _HISTORY_KEY, []) or []
+    day_key = str(session.get("date") or "")
+    history = [item for item in history if str(item.get("date") or "") != day_key]
+    history.append(session)
+    history.sort(key=lambda item: str(item.get("date") or ""))
+    set_persistent_state(store, _HISTORY_KEY, history[-_MAX_HISTORY_SESSIONS:])
 
 
 def enabled(store):
@@ -54,6 +67,7 @@ def _ensure_session(store, day: date):
         current["status"] = "CLOSED"
         current["closed_at"] = datetime.now().astimezone().isoformat()
         _save(store, current)
+        _archive_session(store, current)
         from .telegram_polling import set_persistent_state
         set_persistent_state(store, "entry_timing_training_previous", current)
     current = {
@@ -97,6 +111,12 @@ def _signal_record(signal_id: int, signal):
         "target_r": target_r if target_r > 0 else 1.5,
         "score": int(getattr(signal, "score", 0) or 0),
         "trigger": str(getattr(signal, "trigger", "") or ""),
+        "indicators": {
+            key: value for key, value in (getattr(signal, "indicator_snapshot", {}) or {}).items()
+            if key in ("rsi", "adx", "adx_prev2", "rvol", "crosses20", "cross_age",
+                       "close_pos", "ema21_slope")
+            and isinstance(value, (int, float)) and abs(float(value)) < float("inf")
+        },
         "bars": [],
         "results": {},
     }
@@ -313,6 +333,56 @@ def pending_symbols(store, day: date):
     }
 
 
+
+def _cohort_stats(rows):
+    if not rows:
+        return {"samples": 0, "win_rate_pct": None, "mean_net_r": None, "sl_first": 0}
+    values = [float(item["net_r"]) for item in rows]
+    return {
+        "samples": len(values),
+        "win_rate_pct": round(100 * sum(value > 0 for value in values) / len(values), 1),
+        "mean_net_r": round(mean(values), 4),
+        "sl_first": sum(item.get("first_hit") == "SL" for item in rows),
+    }
+
+
+def build_multiday_report(sessions):
+    """Compare SHORT entry quality by existing indicators over up to ten sessions."""
+    records = [
+        record for session in (sessions or [])
+        for record in (session.get("signals") or {}).values()
+        if str(record.get("side", "")).upper() == "SHORT"
+        and "0" in (record.get("results") or {})
+    ]
+    groups = {"rsi": {}, "rvol": {}, "adx_slope": {}, "trend_age": {}}
+    for record in records:
+        values = record.get("indicators") or {}
+        result = record["results"]["0"]
+        rsi, rvol = values.get("rsi"), values.get("rvol")
+        adx, adx_prev2, age = values.get("adx"), values.get("adx_prev2"), values.get("cross_age")
+        if rsi is not None:
+            key = "<30" if rsi < 30 else "30-40" if rsi < 40 else "40-50" if rsi < 50 else ">=50"
+            groups["rsi"].setdefault(key, []).append(result)
+        if rvol is not None:
+            key = "<1.0" if rvol < 1.0 else ">=1.0"
+            groups["rvol"].setdefault(key, []).append(result)
+        if adx is not None and adx_prev2 is not None:
+            key = "falling" if adx < adx_prev2 else "rising_or_flat"
+            groups["adx_slope"].setdefault(key, []).append(result)
+        key = "no_cross_in_lookback" if age is None else ("0-3_bars" if int(age) <= 3 else "4+_bars")
+        groups["trend_age"].setdefault(key, []).append(result)
+    return {
+        "sessions": len({str(session.get("date")) for session in (sessions or [])}),
+        "short_samples": len(records),
+        "by_rsi": {key: _cohort_stats(rows) for key, rows in groups["rsi"].items()},
+        "by_rvol": {key: _cohort_stats(rows) for key, rows in groups["rvol"].items()},
+        "by_adx_slope": {key: _cohort_stats(rows) for key, rows in groups["adx_slope"].items()},
+        "by_trend_age": {key: _cohort_stats(rows) for key, rows in groups["trend_age"].items()},
+        "research_only": True,
+        "live_strategy_changed": False,
+    }
+
+
 def current_report(store):
     session = _state(store)
     now = datetime.now(IST)
@@ -324,10 +394,19 @@ def current_report(store):
             _save(store, session)
             from .telegram_polling import set_persistent_state
             set_persistent_state(store, "entry_timing_training_previous", session)
+            _archive_session(store, session)
     if session is None:
         from .telegram_polling import get_persistent_state
         session = get_persistent_state(store, "entry_timing_training_previous", None)
-    return build_daily_report(session)
+    report = build_daily_report(session)
+    from .telegram_polling import get_persistent_state
+    history = get_persistent_state(store, _HISTORY_KEY, []) or []
+    if session and session.get("status") == "COLLECTING":
+        history = [item for item in history if item.get("date") != session.get("date")] + [session]
+    elif session and all(item.get("date") != session.get("date") for item in history):
+        history = history + [session]
+    report["multi_day"] = build_multiday_report(history[-_MAX_HISTORY_SESSIONS:])
+    return report
 
 
 def format_daily_report(report):
@@ -346,5 +425,21 @@ def format_daily_report(report):
     lines.append(f"Result: {recommendation.get('status', 'no_result')}")
     if recommendation.get("delay_minutes") is not None:
         lines.append(f"Research candidate: wait {recommendation['delay_minutes']} minutes · improvement {recommendation['improvement_r']:.2f}R")
+    multi = report.get("multi_day") or {}
+    if multi.get("short_samples"):
+        lines.append(f"Multi-day SHORT research: {multi['short_samples']} samples across {multi['sessions']} sessions")
+        for label, key in (("RSI", "by_rsi"), ("RVOL", "by_rvol"),
+                           ("ADX slope", "by_adx_slope"), ("Trend age", "by_trend_age")):
+            cohorts = multi.get(key) or {}
+            ranked = sorted(
+                ((name, stats) for name, stats in cohorts.items() if stats.get("samples", 0) >= 5),
+                key=lambda item: item[1].get("mean_net_r", -999),
+            )
+            if ranked:
+                name, stats = ranked[0]
+                lines.append(
+                    f"SHORT {label} weakest cohort: {name} · n={stats['samples']} · "
+                    f"avg {stats['mean_net_r']:+.2f}R · win {stats['win_rate_pct']:.0f}%"
+                )
     lines.append("Shadow research only. No live entry, score, indicator, SL/TP or alert rule was changed.")
     return "\n".join(lines)
