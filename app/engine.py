@@ -52,6 +52,23 @@ def dispatch_bar_is_fresh(bar_ts, now: datetime) -> bool:
         return False
 
 
+def signal_cooldown_active(bar_ts, last_signal_ts, cooldown_bars: int) -> bool:
+    """Return true through the Nth completed candle after the last same-side signal."""
+    if not last_signal_ts or int(cooldown_bars or 0) <= 0:
+        return False
+    try:
+        current = pd.Timestamp(bar_ts)
+        previous = pd.Timestamp(last_signal_ts)
+        current = current.tz_localize(IST) if current.tzinfo is None else current.tz_convert(IST)
+        previous = previous.tz_localize(IST) if previous.tzinfo is None else previous.tz_convert(IST)
+        return abs(current - previous) <= pd.Timedelta(
+            minutes=ENGINE.candle_min * int(cooldown_bars)
+        )
+    except (TypeError, ValueError, OverflowError):
+        # An unreadable persisted timestamp must not disable duplicate protection.
+        return True
+
+
 def _recover_normal_state_after_gap(state: dict, gap: pd.Timedelta) -> tuple[dict, bool]:
     """Discard stale candidates but never let a missed scan bypass alert cooldown."""
     if gap == pd.Timedelta(minutes=ENGINE.candle_min):
@@ -876,9 +893,7 @@ class Engine:
             if cd:
                 last = self.store.last_signal_ts(module, sig.symbol, sig.side)
                 if last is not None:
-                    lt = pd.Timestamp(last)
-                    lt = lt.tz_localize(IST) if lt.tzinfo is None else lt.tz_convert(IST)
-                    if abs(sig.bar_ts - lt) <= timedelta(minutes=ENGINE.candle_min * cd):
+                    if signal_cooldown_active(sig.bar_ts, last, cd):
                         d["rejects"]["cooldown"] += 1
                         continue
             sig.forced = force
