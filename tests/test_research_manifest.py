@@ -63,3 +63,36 @@ def test_manifest_write_is_atomic_and_readable(tmp_path):
     assert saved[0]["symbol"] == symbols.FIXED_STOCK_SYMBOLS[0]
     assert saved[0]["instrument_key"].startswith("NSE_EQ|")
     assert not target.with_suffix(".csv.tmp").exists()
+
+
+def test_stocks_only_manifest_contains_only_cash_equity_keys():
+    stocks = [
+        SimpleNamespace(
+            symbol=name, key=f"NSE_EQ|ISIN-{name}", is_index=False, expiry=""
+        )
+        for name in symbols.FIXED_STOCK_SYMBOLS
+    ]
+    universe = SimpleNamespace(ready=True, validation_errors=[], normal=stocks)
+    rows = manifest_rows(universe, stocks_only=True)
+    assert len(rows) == len(symbols.FIXED_STOCK_SYMBOLS) == 144
+    assert [row["symbol"] for row in rows] == symbols.FIXED_STOCK_SYMBOLS
+    assert all(row["segment"] == "NSE_EQ" for row in rows)
+    assert all(row["is_index"] == "false" for row in rows)
+    assert all(row["price_source"] == "cash_equity" for row in rows)
+
+
+def test_stocks_only_manifest_rejects_index_or_missing_stock():
+    stocks = [
+        SimpleNamespace(
+            symbol=name, key=f"NSE_EQ|ISIN-{name}", is_index=False, expiry=""
+        )
+        for name in symbols.FIXED_STOCK_SYMBOLS
+    ]
+    stocks[0].is_index = True
+    universe = SimpleNamespace(ready=True, validation_errors=[], normal=stocks)
+    with pytest.raises(ValueError, match="index unexpectedly present"):
+        manifest_rows(universe, stocks_only=True)
+
+    universe.normal.pop()
+    with pytest.raises(ValueError, match="resolved universe mismatch"):
+        manifest_rows(universe, stocks_only=True)
