@@ -30,8 +30,20 @@ MASTER_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{seg}.
 OHLCV = ["open", "high", "low", "close", "volume", "oi"]
 
 
+class UpstoxError(Exception):
+    pass
+
+
+class UpstoxRateLimited(UpstoxError):
+    """Raised while the shared Upstox rate-limit circuit is open."""
+
+    def __init__(self, retry_after: float):
+        self.retry_after = max(0.0, float(retry_after))
+        super().__init__(f"Upstox rate-limit circuit open; retry after {self.retry_after:.1f}s")
+
+
 class Budget:
-    """Sliding-window limiter: per-second, per-minute and per-30-minute caps."""
+    """Sliding-window limiter with a fail-fast, account-wide 429 circuit breaker."""
     def __init__(self, per_sec: int, per_min: int, per_30: int):
         self.caps = ((1.0, per_sec), (60.0, per_min), (1800.0, per_30))
         self.hits: deque = deque()
@@ -43,9 +55,16 @@ class Budget:
 
     def defer(self, seconds: float):
         """Pause all workers after an upstream rate-limit response."""
-        delay = max(0.0, min(30.0, float(seconds)))
+        delay = float(seconds)
+        if not math.isfinite(delay):
+            delay = 1.0
+        delay = max(0.5, delay)
         with self.lock:
             self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay)
+
+    def is_deferred(self) -> bool:
+        with self.lock:
+            return time.monotonic() < self.cooldown_until
 
     def acquire(self):
         wait_started = time.monotonic()
@@ -54,7 +73,9 @@ class Budget:
                 now = time.monotonic()
                 while self.hits and now - self.hits[0] > 1800.0:
                     self.hits.popleft()
-                wait = max(0.0, self.cooldown_until - now)
+                if now < self.cooldown_until:
+                    raise UpstoxRateLimited(self.cooldown_until - now)
+                wait = 0.0
                 for win, cap in self.caps:
                     recent = [h for h in self.hits if now - h <= win]
                     if len(recent) >= cap:
@@ -78,11 +99,9 @@ class Budget:
                 "total": self.total,
                 "wait_seconds": round(self.wait_seconds, 3),
                 "wait_count": self.wait_count,
+                "rate_limited": now < self.cooldown_until,
+                "retry_after_seconds": round(max(0.0, self.cooldown_until - now), 2),
             }
-
-
-class UpstoxError(Exception):
-    pass
 
 
 class UpstoxClient:
@@ -190,7 +209,7 @@ class UpstoxClient:
 
     @staticmethod
     def _retry_after(value, fallback: float) -> float:
-        """Parse Retry-After delta-seconds or HTTP-date, bounded for scan safety."""
+        """Parse Retry-After delta-seconds or HTTP-date without shortening provider delays."""
         delay = None
         if value not in (None, ""):
             try:
@@ -203,7 +222,7 @@ class UpstoxClient:
                     delay = None
         if delay is None or not math.isfinite(delay):
             delay = fallback
-        return max(0.5, min(30.0, delay))
+        return max(0.5, delay)
 
     def _get(self, path: str, params: Optional[dict] = None, retries: int = 3,
              *, latch_auth: bool = True, api_version: Optional[str] = None) -> dict:
@@ -290,15 +309,36 @@ class UpstoxClient:
                 raise UpstoxError(f"optional endpoint auth error {r.status_code}")
 
             if r.status_code == 429:
-                last = UpstoxError("429 rate limited")
                 delay = self._retry_after(r.headers.get("Retry-After"), 2.0 * (attempt + 1))
+                error_code = "unknown"
+                try:
+                    payload = r.json()
+                    errors = payload.get("errors") if isinstance(payload, dict) else None
+                    first_error = errors[0] if isinstance(errors, list) and errors else {}
+                    if isinstance(first_error, dict):
+                        error_code = (
+                            first_error.get("errorCode")
+                            or first_error.get("error_code")
+                            or first_error.get("code")
+                            or error_code
+                        )
+                    elif isinstance(payload, dict):
+                        error_code = payload.get("code") or error_code
+                except (ValueError, TypeError, AttributeError):
+                    pass
+                last = UpstoxRateLimited(delay)
                 with self._state_lock:
                     self.failure_count += 1
-                    self.last_error = str(last)
+                    self.last_error = f"429 rate limited code={str(error_code)[:80]}"
                 self.budget.defer(delay)
-                if attempt + 1 < retries:
-                    continue
-                break
+                # Do not retry this symbol or endpoint. The shared budget now
+                # fails all queued workers fast until Retry-After expires.
+                log.warning(
+                    "Upstox HTTP 429 endpoint=%s error_code=%s retry_after_seconds=%.1f; "
+                    "opening shared request circuit",
+                    path.split("?", 1)[0], str(error_code)[:80], delay,
+                )
+                raise last
 
             if r.status_code in (408, 425) or 500 <= r.status_code <= 599:
                 last = UpstoxError(f"temporary HTTP {r.status_code}")

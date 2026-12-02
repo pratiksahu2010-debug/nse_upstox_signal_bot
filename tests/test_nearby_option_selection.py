@@ -45,6 +45,8 @@ class CandidateQuoteClient:
 
 def _run(monkeypatch, *, fail=False):
     now = datetime(2026, 11, 19, 10, 5, tzinfo=IST)
+    import app.options as options
+    monkeypatch.setattr(options.time, "time", lambda: now.timestamp())
     client = CandidateQuoteClient(now, fail=fail)
     store = MemoryStore()
     engine = Engine(client, store, notify=lambda _message: True)

@@ -3,7 +3,7 @@ import threading
 import pandas as pd
 import pytest
 
-from app.upstox import Budget, UpstoxClient, UpstoxError
+from app.upstox import Budget, UpstoxClient, UpstoxError, UpstoxRateLimited
 
 
 class NoWaitBudget:
@@ -88,7 +88,7 @@ def test_auth_failure_is_latched_until_new_token_is_installed(monkeypatch):
     assert fake.calls[-1][1]["headers"]["Authorization"] == "Bearer new-token"
 
 
-def test_rate_limit_retries_with_invalid_retry_after_fallback(monkeypatch):
+def test_rate_limit_opens_fail_fast_circuit_with_invalid_retry_after_fallback(monkeypatch):
     client = UpstoxClient("token", budget=NoWaitBudget())
     fake = FakeSession([
         FakeResponse(429, headers={"Retry-After": "not-a-number"}),
@@ -97,10 +97,9 @@ def test_rate_limit_retries_with_invalid_retry_after_fallback(monkeypatch):
     monkeypatch.setattr(client, "_session", lambda: fake)
     deferred = []
     monkeypatch.setattr(client.budget, "defer", lambda seconds: deferred.append(seconds))
-    assert client._get("/test", retries=2) == {"ok": True}
-    assert len(fake.calls) == 2
-    # The fallback is shared through the process-wide budget; the retry's
-    # acquire() enforces the wait for every worker rather than sleeping locally.
+    with pytest.raises(UpstoxRateLimited):
+        client._get("/test", retries=2)
+    assert len(fake.calls) == 1
     assert deferred == [2.0]
 
 
@@ -200,42 +199,27 @@ def test_vectorized_candle_frame_preserves_validation_and_timestamp_semantics():
 
 
 
-def test_rate_limit_cooldown_is_shared_by_all_budget_callers(monkeypatch):
+def test_rate_limit_cooldown_is_shared_and_fails_fast_for_all_callers(monkeypatch):
     clock = {"now": 100.0}
-    sleeps = []
-
-    def monotonic():
-        return clock["now"]
-
-    def sleep(seconds):
-        sleeps.append(seconds)
-        clock["now"] += seconds
-
-    monkeypatch.setattr("app.upstox.time.monotonic", monotonic)
-    monkeypatch.setattr("app.upstox.time.sleep", sleep)
+    monkeypatch.setattr("app.upstox.time.monotonic", lambda: clock["now"])
 
     budget = Budget(10, 100, 1000)
     budget.defer(2.0)
 
-    # A different worker's next request must observe the same server cooldown.
+    # Every worker observes the same circuit and fails fast during Retry-After.
+    with pytest.raises(UpstoxRateLimited):
+        budget.acquire()
+    assert budget.usage()["rate_limited"] is True
+
+    # A new request is allowed once the provider cooldown has elapsed.
+    clock["now"] = 102.1
     budget.acquire()
-    assert sleeps == [2.0]
     assert budget.usage()["total"] == 1
 
 
-def test_429_applies_shared_cooldown_before_retry(monkeypatch):
+def test_429_opens_shared_circuit_and_next_request_succeeds_after_retry_after(monkeypatch):
     clock = {"now": 200.0}
-    sleeps = []
-
-    def monotonic():
-        return clock["now"]
-
-    def sleep(seconds):
-        sleeps.append(seconds)
-        clock["now"] += seconds
-
-    monkeypatch.setattr("app.upstox.time.monotonic", monotonic)
-    monkeypatch.setattr("app.upstox.time.sleep", sleep)
+    monkeypatch.setattr("app.upstox.time.monotonic", lambda: clock["now"])
 
     budget = Budget(10, 100, 1000)
     client = UpstoxClient("token", budget=budget)
@@ -245,8 +229,16 @@ def test_429_applies_shared_cooldown_before_retry(monkeypatch):
     ])
     monkeypatch.setattr(client, "_session", lambda: fake)
 
+    # Do not retry the same endpoint/request; open the shared account circuit.
+    with pytest.raises(UpstoxRateLimited):
+        client._get("/test", retries=2)
+    assert len(fake.calls) == 1
+    assert budget.usage()["rate_limited"] is True
+
+    # A fresh request after Retry-After can proceed normally.
+    clock["now"] = 203.1
     assert client._get("/test", retries=2) == {"ok": True}
-    assert sleeps == [3.0]
+    assert len(fake.calls) == 2
     assert budget.usage()["total"] == 2
 
 

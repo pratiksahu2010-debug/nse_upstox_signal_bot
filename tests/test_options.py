@@ -94,3 +94,16 @@ def test_snapshot_metrics_rejects_future_timestamp_as_not_fresh():
     assert valid is False
     assert reason == "quote_stale"
 
+
+
+def test_snapshot_metrics_uses_evaluation_clock_by_default(monkeypatch):
+    import app.options as options
+
+    now = 1_800_000_000.0
+    monkeypatch.setattr(options.time, "time", lambda: now)
+    metrics = options.snapshot_metrics({
+        "last_price": 10.0,
+        "timestamp": (now - 7) * 1000,
+        "depth": {"buy": [{"price": 9.9}], "sell": [{"price": 10.1}]},
+    })
+    assert metrics["quote_age_sec"] == 7.0

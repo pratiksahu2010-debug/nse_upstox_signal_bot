@@ -359,6 +359,11 @@ class Engine:
                 st.err = str(e)[:160]
                 if getattr(self.client, "auth_failed", False):
                     raise
+                budget = getattr(self.client, "budget", None)
+                if budget is not None and getattr(budget, "is_deferred", lambda: False)():
+                    # A 429 is account-wide: do not fall through to another
+                    # endpoint for this symbol while the global circuit is open.
+                    raise
                 log.warning(
                     "historical warm-up failed for %s; trying intraday-only data: %s: %s",
                     st.info.symbol, type(e).__name__, str(e)[:160],
@@ -439,7 +444,14 @@ class Engine:
                         if stale_age <= pd.Timedelta(minutes=ENGINE.candle_min):
                             retry.append(st)
                             retry_details.append(f"{symbol}:stale:{df.index[-1].isoformat()}")
-                if not retry or getattr(self.client, "auth_failed", False):
+                budget = getattr(self.client, "budget", None)
+                rate_limited = budget is not None and getattr(budget, "is_deferred", lambda: False)()
+                if rate_limited:
+                    log.warning(
+                        "Upstox rate-limit circuit open; aborting scan retry pass pending=%d",
+                        len(retry),
+                    )
+                if not retry or getattr(self.client, "auth_failed", False) or rate_limited:
                     break
                 all_empty = all((out.get(s.info.symbol) is None or len(out[s.info.symbol]) == 0) for s in retry)
                 if all_empty and len(retry) >= 0.8 * max(1, len(states)):
@@ -942,7 +954,7 @@ class Engine:
                                 and value.get("instrument_token") == candidate["_key"]), None)
                 if candidate is atm:
                     atm_raw = raw
-                metrics = snapshot_metrics(raw, now.timestamp()) if raw is not None else {}
+                metrics = snapshot_metrics(raw) if raw is not None else {}
                 valid, reason = validate_option_liquidity(
                     metrics, OPTION_MIN_VOLUME, OPTION_MIN_OI,
                     OPTION_MAX_SPREAD_PCT, OPTION_MAX_QUOTE_AGE_SEC,
@@ -960,7 +972,7 @@ class Engine:
                 status = "LIQUIDITY_VERIFIED"
             else:
                 selected, raw = atm, atm_raw
-                metrics = snapshot_metrics(raw, now.timestamp()) if raw is not None else {}
+                metrics = snapshot_metrics(raw) if raw is not None else {}
                 status = "ATM_FALLBACK_UNVERIFIED"
             selected = dict(selected)
             # Do not reject an unverified ATM fallback yet. The selected contract
@@ -1059,7 +1071,7 @@ class Engine:
                         continue
                     retained.append(sig)
                     continue
-                metrics = snapshot_metrics(raw, now.timestamp())
+                metrics = snapshot_metrics(raw)
                 sig.option.update(metrics)
                 if OPTION_LIQUIDITY_CHECKS:
                     valid, reason = validate_option_liquidity(
@@ -1278,7 +1290,7 @@ class Engine:
         rest_keys = []
         for _row, key, _tracking in keyed:
             raw = quote_for(key)
-            metrics = snapshot_metrics(raw, now.timestamp()) if raw is not None else {}
+            metrics = snapshot_metrics(raw) if raw is not None else {}
             age = metrics.get("quote_age_sec")
             if age is None or age > OPTION_MAX_QUOTE_AGE_SEC:
                 if key not in rest_keys:
@@ -1306,7 +1318,7 @@ class Engine:
             raw = quote_for(key)
             if raw is None:
                 continue
-            metrics = snapshot_metrics(raw, now.timestamp())
+            metrics = snapshot_metrics(raw)
             updated = update_option_tracking(old, metrics, OPTION_MAX_QUOTE_AGE_SEC)
             if updated != old:
                 try:
