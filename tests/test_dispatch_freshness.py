@@ -45,3 +45,22 @@ def test_database_cooldown_normalizes_naive_persisted_timestamps():
     last = "2026-11-23T10:00:00"
     current = pd.Timestamp("2026-11-23T10:20:00+05:30")
     assert signal_cooldown_active(current, last, 4)
+
+
+
+def test_memory_store_cooldown_timestamp_is_symbol_wide_across_directions():
+    from datetime import datetime
+    from app.db import MemoryStore
+
+    store = MemoryStore()
+    long_ts = datetime(2026, 11, 23, 10, 0, tzinfo=IST)
+    short_ts = datetime(2026, 11, 23, 10, 5, tzinfo=IST)
+    store.rows.extend([
+        {"module": "normal", "symbol": "RELIANCE", "side": "LONG", "bar_ts": long_ts},
+        {"module": "normal", "symbol": "RELIANCE", "side": "SHORT", "bar_ts": short_ts},
+        {"module": "normal", "symbol": "TCS", "side": "LONG", "bar_ts": short_ts},
+    ])
+
+    assert store.last_signal_ts("normal", "RELIANCE") == short_ts
+    assert store.last_signal_ts("normal", "RELIANCE", "LONG") == long_ts
+    assert store.last_signal_ts("normal", "TCS") == short_ts
