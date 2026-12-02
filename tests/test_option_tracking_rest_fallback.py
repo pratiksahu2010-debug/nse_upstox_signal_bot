@@ -69,6 +69,8 @@ def test_open_option_tracking_uses_batched_rest_fallback_for_missing_or_stale_st
     monkeypatch, stream_quote
 ):
     now = datetime(2026, 11, 19, 10, 10, tzinfo=IST)
+    import app.options as options
+    monkeypatch.setattr(options.time, "time", lambda: now.timestamp())
     client = FakeClient(now)
     store = TrackingStore()
     engine = Engine(client, store)
