@@ -158,7 +158,9 @@ def test_cycle_commits_triggered_only_when_dispatch_persisted_signal(monkeypatch
     monkeypatch.setattr(engine_module, "add_indicators", lambda frame: frame)
     monkeypatch.setattr(engine_module, "compute_features", lambda _frame: features)
     monkeypatch.setattr(mod_normal, "setup_side", lambda _features: 1)
-    monkeypatch.setattr(mod_normal, "rsi_triggered", lambda _features, _side: True)
+    monkeypatch.setattr(mod_normal, "score_signal", lambda _features, _side: 8)
+    monkeypatch.setattr(mod_normal, "score_breakdown", lambda _features, _side: {})
+    monkeypatch.setattr(mod_normal, "confirmation_gate", lambda _features, _side: True)
     monkeypatch.setattr(mod_normal, "evaluate", lambda *_args: (signal, None))
 
     persisted = [False]
