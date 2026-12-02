@@ -104,8 +104,8 @@ jobs:
               current += timedelta(days=1)
           if not days:
               raise SystemExit("The selected range contains no regular NSE sessions.")
-          os.makedirs("research_data", exist_ok=True)
-          with open("research_data/nse_calendar.csv", "w", newline="", encoding="utf-8") as f:
+          os.makedirs("research_calendar", exist_ok=True)
+          with open("research_calendar/nse_calendar.csv", "w", newline="", encoding="utf-8") as f:
               writer = csv.writer(f)
               writer.writerow(["date"])
               writer.writerows([[day.isoformat()] for day in days])
@@ -119,7 +119,7 @@ jobs:
             --output-dir research_results/data_quality \
             --from-date "${FROM_DATE}" \
             --to-date "${TO_DATE}" \
-            --calendar research_data/nse_calendar.csv
+            --calendar research_calendar/nse_calendar.csv
 
       - name: Replay live Normal strategy on unseen evaluation sessions
         run: |
