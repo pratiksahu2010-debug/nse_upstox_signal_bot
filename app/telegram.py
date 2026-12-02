@@ -62,69 +62,91 @@ def format_signal(sig: Signal) -> str:
         lines.append(_b("FORCED TEST"))
     return "\n".join(lines)
 
-def send(text: str, silent: bool = False, signal_id: Optional[int] = None) -> bool:
+def _send_payload(payload: dict, signal_label=None) -> bool:
+    """Send one Telegram message with bounded retry and the shared chat limiter."""
     if DRY_RUN or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        log.info("[telegram %s]\n%s", "dry-run" if DRY_RUN else "not configured", text)
+        log.info("[telegram %s]\n%s", "dry-run" if DRY_RUN else "not configured", payload.get("text", ""))
         return DRY_RUN
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML",
-               "disable_web_page_preview": True, "disable_notification": silent}
-    if signal_id is not None:
-        payload["reply_markup"] = {"inline_keyboard": [[
-            {"text": "👍 Good", "callback_data": f"fb:{int(signal_id)}:GOOD"},
-            {"text": "👎 Bad", "callback_data": f"fb:{int(signal_id)}:BAD"},
-            {"text": "⏰ Late", "callback_data": f"fb:{int(signal_id)}:LATE"},
-            {"text": "🚫 Fake", "callback_data": f"fb:{int(signal_id)}:FAKE"},
-            {"text": "⏭ Skip", "callback_data": f"fb:{int(signal_id)}:SKIP"}
-        ]]}
     for attempt in range(4):
-        with _lock:  # Telegram: ~1 msg/s per chat
+        with _lock:  # Telegram: approximately 1 message/second per chat.
             wait = 1.1 - (time.monotonic() - _last[0])
-            if wait > 0:
-                time.sleep(wait)
+            if wait > 0: time.sleep(wait)
             _last[0] = time.monotonic()
         try:
             r = requests.post(url, json=payload, timeout=15)
             if r.status_code == 200:
-                try:
-                    body = r.json()
+                try: body = r.json()
                 except (ValueError, TypeError):
-                    log.error("telegram returned HTTP 200 with an unreadable response")
-                    return False
+                    log.error("telegram returned HTTP 200 with an unreadable response"); return False
                 if not isinstance(body, dict) or body.get("ok") is not True:
                     error_code = body.get("error_code") if isinstance(body, dict) else None
-                    log.error("telegram API rejected message despite HTTP 200 (error_code=%s)", error_code)
-                    return False
+                    log.error("telegram API rejected message despite HTTP 200 (error_code=%s)", error_code); return False
                 message_id = (body.get("result") or {}).get("message_id")
-                log.info("telegram delivered message_id=%s signal_id=%s", message_id, signal_id)
+                log.info("telegram delivered message_id=%s signal_group=%s", message_id, signal_label)
                 return True
             if r.status_code == 429:
-                # Telegram may return a malformed/non-JSON body during overload.
-                # Keep retry bounded so a bad response cannot crash delivery or
-                # block the worker for an unbounded period.
                 try:
-                    body = r.json()
-                    parameters = body.get("parameters", {}) if isinstance(body, dict) else {}
+                    body = r.json(); parameters = body.get("parameters", {}) if isinstance(body, dict) else {}
                     retry_after = float(parameters.get("retry_after", 3))
-                except (ValueError, TypeError, AttributeError):
-                    retry_after = 3.0
-                if not (retry_after > 0 and retry_after < float("inf")):
-                    retry_after = 3.0
-                time.sleep(max(1.0, min(30.0, retry_after)) + 0.5)
-                continue
+                except (ValueError, TypeError, AttributeError): retry_after = 3.0
+                if not (retry_after > 0 and retry_after < float("inf")): retry_after = 3.0
+                time.sleep(max(1.0, min(30.0, retry_after)) + 0.5); continue
             log.error("telegram request returned HTTP %s", r.status_code)
-            if r.status_code in (400, 401, 403, 404):
-                return False
-            # Telegram can return transient gateway/server errors. Retry with
-            # bounded backoff rather than immediately hammering the Bot API.
+            if r.status_code in (400, 401, 403, 404): return False
             if r.status_code in (408, 425) or 500 <= r.status_code <= 599:
-                if attempt < 3:
-                    time.sleep(min(8.0, 1.0 * (2 ** attempt)))
+                if attempt < 3: time.sleep(min(8.0, 1.0 * (2 ** attempt)))
                 continue
-            # Other non-success responses are not expected to recover by retry.
             return False
         except requests.RequestException as exc:
-            # requests exception text can contain the complete Bot API URL and token.
             log.error("telegram request failed (%s)", type(exc).__name__)
             time.sleep(2 * (attempt + 1))
     return False
+
+def _feedback_row(signal_id: int) -> list:
+    return [
+        {"text": "👍 Good", "callback_data": f"fb:{int(signal_id)}:GOOD"},
+        {"text": "👎 Bad", "callback_data": f"fb:{int(signal_id)}:BAD"},
+        {"text": "⏰ Late", "callback_data": f"fb:{int(signal_id)}:LATE"},
+        {"text": "🚫 Fake", "callback_data": f"fb:{int(signal_id)}:FAKE"},
+        {"text": "⏭ Skip", "callback_data": f"fb:{int(signal_id)}:SKIP"},
+    ]
+
+def send(text: str, silent: bool = False, signal_id: Optional[int] = None) -> bool:
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML",
+               "disable_web_page_preview": True, "disable_notification": silent}
+    if signal_id is not None: payload["reply_markup"] = {"inline_keyboard": [_feedback_row(signal_id)]}
+    return _send_payload(payload, signal_label=signal_id)
+
+def _batch_groups(items, max_items: int = 8, max_chars: int = 3500):
+    """Split alerts into Telegram-safe messages with per-signal feedback rows."""
+    groups, current = [], []
+    separator = "\n\n────────────\n\n"
+    current_chars = len("<b>Signal batch</b>\n\n")
+    for item in items:
+        body = str(item.get("text") or "")
+        added = len(body) + (len(separator) if current else 0)
+        if current and (len(current) >= max_items or current_chars + added > max_chars):
+            groups.append(current); current = []; current_chars = len("<b>Signal batch</b>\n\n"); added = len(body)
+        current.append({**item, "text": body}); current_chars += added
+    if current: groups.append(current)
+    return groups
+
+def send_batch(items: list) -> list:
+    """Send alerts in groups; return an individual delivery result per signal."""
+    items = list(items or [])
+    if not items: return []
+    if DRY_RUN or not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        for item in items:
+            log.info("[telegram %s]\n%s", "dry-run" if DRY_RUN else "not configured", item.get("text", ""))
+        return [bool(DRY_RUN)] * len(items)
+    results = []; separator = "\n\n────────────\n\n"
+    for group in _batch_groups(items):
+        body = separator.join(item["text"] for item in group)
+        keyboard = [_feedback_row(item["signal_id"]) for item in group if item.get("signal_id") is not None]
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": body, "parse_mode": "HTML",
+                   "disable_web_page_preview": True, "disable_notification": False}
+        if keyboard: payload["reply_markup"] = {"inline_keyboard": keyboard}
+        label = ",".join(str(item.get("signal_id")) for item in group if item.get("signal_id") is not None)
+        ok = _send_payload(payload, signal_label=label); results.extend([ok] * len(group))
+    return results
