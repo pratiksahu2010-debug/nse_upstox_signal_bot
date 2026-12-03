@@ -103,7 +103,8 @@ def _signal_record(signal_id: int, signal):
     indicators = {
         key: value for key, value in (getattr(signal, "indicator_snapshot", {}) or {}).items()
         if key in ("rsi", "adx", "adx_prev2", "rvol", "crosses20", "cross_age",
-                   "close_pos", "ema21_slope", "close", "vwap", "atr")
+                   "close_pos", "body_frac", "range_atr", "ema21_slope",
+                   "ema9", "ema21", "close", "vwap", "atr")
         and isinstance(value, (int, float)) and abs(float(value)) < float("inf")
     }
     close, vwap, atr = indicators.get("close"), indicators.get("vwap"), indicators.get("atr")
@@ -482,6 +483,30 @@ def build_multiday_report(sessions):
 
     short_quality = entry_quality_cohorts(short_records, "SHORT")
     long_quality = entry_quality_cohorts(long_records, "LONG")
+
+    def candle_quality_cohorts(items):
+        """Describe signal-candle body conviction and range without gating entries."""
+        cohorts = {"body_frac": {}, "range_atr": {}}
+        for session, record in items:
+            values = record.get("indicators") or {}
+            result = dated_result(session, record)
+            body = values.get("body_frac")
+            if body is not None:
+                body = float(body)
+                if 0.0 <= body <= 1.0:
+                    band = "<0.35" if body < 0.35 else "0.35-0.60" if body < 0.60 else ">=0.60"
+                    cohorts["body_frac"].setdefault(band, []).append(result)
+            candle_range = values.get("range_atr")
+            if candle_range is not None:
+                candle_range = float(candle_range)
+                if candle_range >= 0.0:
+                    band = "<0.75" if candle_range < 0.75 else "0.75-1.50" if candle_range <= 1.50 else ">1.50"
+                    cohorts["range_atr"].setdefault(band, []).append(result)
+        return {
+            metric: {band: _cohort_stats(rows) for band, rows in bands.items()}
+            for metric, bands in cohorts.items()
+        }
+
     return {
         "sessions": len({str(session.get("date")) for session, _ in records}),
         "short_samples": len(short_records),
@@ -492,6 +517,8 @@ def build_multiday_report(sessions):
         "by_trend_age": {key: _cohort_stats(rows) for key, rows in groups["trend_age"].items()},
         "short_entry_quality": short_quality,
         "long_entry_quality": long_quality,
+        "short_candle_quality": candle_quality_cohorts(short_records),
+        "long_candle_quality": candle_quality_cohorts(long_records),
         "validation_requirements": {
             "minimum_trades_per_cohort": 100,
             "minimum_sessions": 20,
