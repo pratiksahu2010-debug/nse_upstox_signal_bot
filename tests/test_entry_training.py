@@ -191,3 +191,57 @@ def test_signal_record_keeps_existing_entry_quality_indicators():
     record = _signal_record(12, Signal(stamp))
     assert record["indicators"]["adx"] == 25.0
     assert record["indicators"]["rvol"] == 1.4
+
+    
+def test_signal_record_preserves_candle_quality_features_for_research():
+    from app.entry_training import _signal_record
+
+    stamp = datetime(2026, 11, 27, 9, 15, tzinfo=IST)
+
+    class CandleSignal(Signal):
+        indicator_snapshot = {
+            "rsi": 43.0,
+            "body_frac": 0.62,
+            "close_pos": 0.84,
+            "range_atr": 1.1,
+            "ema9": 101.0,
+            "ema21": 100.5,
+        }
+
+    record = _signal_record(21, CandleSignal(stamp))
+    assert record["indicators"]["body_frac"] == 0.62
+    assert record["indicators"]["close_pos"] == 0.84
+    assert record["indicators"]["range_atr"] == 1.1
+    assert record["indicators"]["ema9"] == 101.0
+
+
+def test_multiday_report_splits_candle_quality_by_direction_without_live_gates():
+    from app.entry_training import build_multiday_report
+
+    sessions = [{
+        "date": "2026-12-02",
+        "signals": {
+            "1": {
+                "side": "SHORT",
+                "indicators": {"body_frac": 0.7, "range_atr": 1.2},
+                "results": {"0": {"net_r": 1.5, "first_hit": "TP1"}},
+            },
+            "2": {
+                "side": "SHORT",
+                "indicators": {"body_frac": 0.2, "range_atr": 1.8},
+                "results": {"0": {"net_r": -1.0, "first_hit": "SL"}},
+            },
+            "3": {
+                "side": "LONG",
+                "indicators": {"body_frac": 0.5, "range_atr": 0.6},
+                "results": {"0": {"net_r": 0.5, "first_hit": "TIME"}},
+            },
+        },
+    }]
+    report = build_multiday_report(sessions)
+    assert report["short_candle_quality"]["body_frac"][">=0.60"]["samples"] == 1
+    assert report["short_candle_quality"]["body_frac"]["<0.35"]["mean_net_r"] == -1.0
+    assert report["short_candle_quality"]["range_atr"][">1.50"]["sl_first"] == 1
+    assert report["long_candle_quality"]["body_frac"]["0.35-0.60"]["samples"] == 1
+    assert report["long_candle_quality"]["range_atr"]["<0.75"]["samples"] == 1
+    assert report["live_strategy_changed"] is False
