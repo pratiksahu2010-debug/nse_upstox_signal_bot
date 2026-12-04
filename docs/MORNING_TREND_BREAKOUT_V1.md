@@ -44,7 +44,7 @@ test.
 - Stop: 2.5 × signal ATR from the next-candle-open entry.
 - No fixed profit target; exit at stop or the final available candle of the
   trading session.
-- If a stop is touched, stop-first treatment is conservative.
+- If a stop is touched, stop-first treatment is used; adverse gaps through the stop fill at the bar open.
 - Assumed round-trip cost defaults to 0.07% of underlying entry price and can be
   changed with the replay CLI. It is an assumption, not broker-verified cost.
 - Stop prices are rounded away from entry to the supplied underlying tick size.
@@ -59,7 +59,7 @@ the historical 5m audit.
 python -m scripts.replay_morning_breakout \
   --input-dir research_data/nse_5m \
   --output research_results/morning_breakout_v1.csv \
-  --evaluation-from-date 2026-10-19 \
+  --evaluation-from-date 2026-10-28 \
   --warmup-sessions 6 \
   --quality-summary research_data/nse_5m/symbol_summary.csv
 ~~~
