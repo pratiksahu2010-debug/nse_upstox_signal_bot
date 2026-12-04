@@ -92,9 +92,11 @@ def test_completed_15m_bias_only_appears_after_third_five_minute_bar():
     bias = _completed_15m_bias(frame)
     assert bias.iloc[0] == 0
     assert bias.iloc[1] == 0
-    assert bias.iloc[2] == 1
-    assert bias.iloc[3] == 1
-    assert bias.iloc[4] == 1
+    # The first 15m close equals its EMA20; the next completed 15m bar
+    # creates a positive bias, available only after its third 5m candle.
+    assert bias.iloc[2] == 0
+    assert bias.iloc[3] == 0
+    assert bias.iloc[4] == 0
     assert bias.iloc[5] == 1
 
 
