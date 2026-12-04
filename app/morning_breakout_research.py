@@ -265,7 +265,10 @@ def replay_frame(
             bars_held += 1
             touched = float(bar["low"]) <= stop if side > 0 else float(bar["high"]) >= stop
             if touched:
-                exit_price = stop
+                # Respect adverse opening gaps through the stop instead of
+                # assuming a fill at a better, stale stop price.
+                bar_open = float(bar["open"])
+                exit_price = min(bar_open, stop) if side > 0 else max(bar_open, stop)
                 exit_stamp = ind.index[j] + pd.Timedelta(minutes=5)
                 exit_reason = "STOP"
                 break
