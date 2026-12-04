@@ -60,13 +60,14 @@ python -m scripts.replay_morning_breakout \
   --input-dir research_data/nse_5m \
   --output research_results/morning_breakout_v1.csv \
   --evaluation-from-date 2026-10-28 \
-  --warmup-sessions 6 \
-  --quality-summary research_data/nse_5m/symbol_summary.csv
+  --warmup-sessions 6
 ~~~
 
-The script writes one row per trade and prints LONG/SHORT metrics. Use at least
-six distinct prior sessions as warm-up and use a later chronological period as
-the scored holdout. Do not select thresholds on the holdout.
+The script writes one row per trade and prints LONG/SHORT metrics. If a
+symbol_summary.csv from the historical data-quality audit is available, pass it
+with --quality-summary to require every input symbol to have PASS status. Use
+at least six distinct prior sessions as warm-up and use a later chronological
+period as the scored holdout. Do not select thresholds on the holdout.
 
 ## Validation gates before any live integration
 
